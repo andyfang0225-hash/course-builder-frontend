@@ -11,18 +11,28 @@ interface Props {
   whiteboardId: string;
 }
 
-function parseContent(raw: string): PartialBlock[] | undefined {
-  if (!raw) return undefined;
+// 解析 document_content：可能是已經結構化的 BlockNote JSON，
+// 或是「原始 Markdown」（例如 /to-note 端點直接灌進來的講義）。
+// 後者要在 mount 後用 editor.tryParseMarkdownToBlocks 轉成 blocks。
+type ParsedContent =
+  | { kind: 'blocks'; blocks: PartialBlock[] }
+  | { kind: 'markdown'; markdown: string }
+  | { kind: 'empty' };
+
+function parseContent(raw: string): ParsedContent {
+  if (!raw) return { kind: 'empty' };
   try {
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed as PartialBlock[];
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return { kind: 'blocks', blocks: parsed as PartialBlock[] };
+    }
   } catch {}
-  return [{ type: 'paragraph', content: raw }];
+  return { kind: 'markdown', markdown: raw };
 }
 
 export default function DocumentEditor({ whiteboardId }: Props) {
   const [loaded, setLoaded] = useState(false);
-  const [initialContent, setInitialContent] = useState<PartialBlock[] | undefined>(undefined);
+  const [parsed, setParsed] = useState<ParsedContent>({ kind: 'empty' });
 
   useEffect(() => {
     let cancelled = false;
@@ -36,7 +46,7 @@ export default function DocumentEditor({ whiteboardId }: Props) {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (cancelled) return;
-        setInitialContent(parseContent(data.whiteboard?.document_content ?? ''));
+        setParsed(parseContent(data.whiteboard?.document_content ?? ''));
       } catch (err) {
         console.error('讀取文件失敗', err);
       } finally {
@@ -54,19 +64,44 @@ export default function DocumentEditor({ whiteboardId }: Props) {
     <DocumentEditorInner
       key={whiteboardId}
       whiteboardId={whiteboardId}
-      initialContent={initialContent}
+      parsed={parsed}
     />
   );
 }
 
 function DocumentEditorInner({
   whiteboardId,
-  initialContent,
+  parsed,
 }: {
   whiteboardId: string;
-  initialContent: PartialBlock[] | undefined;
+  parsed: ParsedContent;
 }) {
+  // markdown 模式：先給空 doc，等 editor 建好後再 async 轉成 blocks。
+  const initialContent: PartialBlock[] | undefined =
+    parsed.kind === 'blocks' ? parsed.blocks : undefined;
   const editor = useCreateBlockNote({ initialContent });
+
+  // markdown → blocks 一次性轉換（只在第一次開啟時跑）
+  // replaceBlocks 會觸發 BlockNoteView 的 onChange，由 handleContentChange 把 JSON 寫回去；
+  // 之後再開這份筆記會直接走 'blocks' 分支，不會再轉一次。
+  useEffect(() => {
+    if (parsed.kind !== 'markdown') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const blocks = await editor.tryParseMarkdownToBlocks(parsed.markdown);
+        if (cancelled || !blocks?.length) return;
+        editor.replaceBlocks(editor.document, blocks);
+      } catch (err) {
+        console.error('Markdown 轉 blocks 失敗，保留原始文字當 fallback', err);
+        // 失敗時降級成單一段落，至少別讓使用者看到空畫面
+        editor.replaceBlocks(editor.document, [
+          { type: 'paragraph', content: parsed.markdown },
+        ]);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [editor, parsed]);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
 
   const contentSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);

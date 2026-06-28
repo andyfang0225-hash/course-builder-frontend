@@ -30,6 +30,8 @@ import uuid
 import asyncio  # 引入 asyncio 以處理並行任務
 import httpx
 import logging
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad, unpad
 from dotenv import load_dotenv
 from google.api_core import exceptions as google_exceptions
 try:
@@ -63,40 +65,52 @@ if not TAVILY_API_KEY:
 genai.configure(api_key=GEMINI_API_KEY)
 tavily_client = AsyncTavilyClient(api_key=TAVILY_API_KEY)
 
-# --- ECPay 綠界金流 ---
-ECPAY_MERCHANT_ID = os.getenv("ECPAY_MERCHANT_ID")
-ECPAY_HASH_KEY = os.getenv("ECPAY_HASH_KEY")
-ECPAY_HASH_IV = os.getenv("ECPAY_HASH_IV")
-ECPAY_AIO_URL = os.getenv(
-    "ECPAY_AIO_URL",
-    "https://payment-stage.ecpay.com.tw/Cashier/AioCheckOut/V5",  # 未設定時走測試環境
-)
-ECPAY_RETURN_URL = os.getenv("ECPAY_RETURN_URL", "http://localhost:8000/api/ecpay/webhook")
-ECPAY_CLIENT_BACK_URL = os.getenv("ECPAY_CLIENT_BACK_URL", "http://localhost:3000")
+# --- NewebPay 藍新金流 ---
+NEWEBPAY_MERCHANT_ID = os.getenv("NEWEBPAY_MERCHANT_ID")
+NEWEBPAY_HASH_KEY = os.getenv("NEWEBPAY_HASH_KEY")
+NEWEBPAY_HASH_IV = os.getenv("NEWEBPAY_HASH_IV")
+# 測試環境預設 https://ccore.newebpay.com/MPG/mpg_gateway，正式環境是 https://core.newebpay.com/MPG/mpg_gateway
+NEWEBPAY_URL = os.getenv("NEWEBPAY_URL", "https://ccore.newebpay.com/MPG/mpg_gateway")
+NEWEBPAY_RETURN_URL = os.getenv("NEWEBPAY_RETURN_URL", "http://localhost:8000/api/newebpay/webhook")
 
 
-def _ecpay_url_encode(raw: str) -> str:
-    """模擬 .NET HttpUtility.UrlEncode：spaces → +，但 - _ . ! * ( ) 不編碼，最後全部轉小寫。"""
-    encoded = urllib.parse.quote_plus(raw).lower()
-    for old, new in (("%2d", "-"), ("%5f", "_"), ("%2e", "."),
-                     ("%21", "!"), ("%2a", "*"), ("%28", "("), ("%29", ")")):
-        encoded = encoded.replace(old, new)
-    return encoded
+def _newebpay_require_keys() -> None:
+    if not (NEWEBPAY_MERCHANT_ID and NEWEBPAY_HASH_KEY and NEWEBPAY_HASH_IV):
+        raise HTTPException(status_code=500, detail="藍新環境變數未設定完整")
 
 
-def ecpay_check_mac_value(params: dict) -> str:
-    """依綠界規範計算 CheckMacValue。"""
-    if not ECPAY_HASH_KEY or not ECPAY_HASH_IV:
-        raise HTTPException(status_code=500, detail="綠界 HashKey/HashIV 未設定")
-    filtered = {k: v for k, v in params.items() if k != "CheckMacValue"}
-    sorted_items = sorted(filtered.items(), key=lambda x: x[0].lower())
-    raw = (
-        f"HashKey={ECPAY_HASH_KEY}&"
-        + "&".join(f"{k}={v}" for k, v in sorted_items)
-        + f"&HashIV={ECPAY_HASH_IV}"
+def newebpay_encrypt(params: dict) -> str:
+    """AES-256-CBC 加密：URL-encoded query string → hex 字串（TradeInfo）。
+    HashKey 必須 32 bytes，HashIV 必須 16 bytes，否則 PyCryptodome 會丟 ValueError。"""
+    _newebpay_require_keys()
+    raw = urllib.parse.urlencode(params)
+    cipher = AES.new(
+        NEWEBPAY_HASH_KEY.encode("utf-8"),
+        AES.MODE_CBC,
+        NEWEBPAY_HASH_IV.encode("utf-8"),
     )
-    encoded = _ecpay_url_encode(raw)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest().upper()
+    encrypted = cipher.encrypt(pad(raw.encode("utf-8"), AES.block_size))
+    return encrypted.hex()
+
+
+def newebpay_decrypt(hex_str: str) -> dict:
+    """AES-256-CBC 解密 webhook 的 TradeInfo（hex）→ JSON dict。
+    由於下單時 RespondType=JSON，藍新回拋的明文也是 JSON 字串。"""
+    _newebpay_require_keys()
+    cipher = AES.new(
+        NEWEBPAY_HASH_KEY.encode("utf-8"),
+        AES.MODE_CBC,
+        NEWEBPAY_HASH_IV.encode("utf-8"),
+    )
+    decrypted = unpad(cipher.decrypt(bytes.fromhex(hex_str)), AES.block_size)
+    return json.loads(decrypted.decode("utf-8"))
+
+
+def newebpay_trade_sha(trade_info_hex: str) -> str:
+    """SHA256("HashKey={KEY}&{TradeInfo}&HashIV={IV}") 後轉大寫；下單與驗 webhook 都用同一條規則。"""
+    _newebpay_require_keys()
+    raw = f"HashKey={NEWEBPAY_HASH_KEY}&{trade_info_hex}&HashIV={NEWEBPAY_HASH_IV}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest().upper()
 
 # 初始化模型 (維持原本的 Gemini 2.5 Flash)
 model_text = genai.GenerativeModel('gemini-2.5-flash')
@@ -159,6 +173,38 @@ class ConnectionCreate(BaseModel):
     target_note_id: str
 
 
+class LearningPlanRequest(BaseModel):
+    topic: str
+
+
+class SuggestedCourse(BaseModel):
+    course_id: str
+    title: str
+    description: str
+    status: str = "pending"
+
+
+class PlanStep(BaseModel):
+    step_number: int
+    title: str
+    description: str
+    suggested_courses: list[SuggestedCourse] = []
+
+
+class LearningPlanResponse(BaseModel):
+    plan_id: str
+    topic: str
+    steps: list[PlanStep]
+
+
+class SubCourseRequest(BaseModel):
+    course_id: str
+    course_title: str
+    current_step_title: str
+    # 整個學習計畫的 JSON（含 plan_id, topic, steps）；不嚴格驗證內部結構，純粹當 prompt 上下文
+    full_plan_context: dict
+
+
 def calculate_similarity(vec1, vec2):
     v1, v2 = np.array(vec1), np.array(vec2)
     n1, n2 = np.linalg.norm(v1), np.linalg.norm(v2)
@@ -214,6 +260,7 @@ def split_into_chunks(text: str, target_size: int = 500, max_size: int = 800) ->
 # 注意：僅在單一 uvicorn worker / 單機部署下有效；多 worker 或多機請改用 Redis。
 RATE_LIMITS: dict[str, tuple[int, int]] = {
     "generate_course": (5, 3600),   # 每小時 5 次
+    "generate_plan":   (10, 3600),  # 比 course 寬鬆：plan 只是 outline、token 開銷低
     "chat":            (60, 3600),  # 每小時 60 次
     "ta_chat":         (60, 3600),  # 每小時 60 次
 }
@@ -302,52 +349,6 @@ async def gemini_call(coro_factory, *, retries: int = 2, base_backoff: float = 1
             await asyncio.sleep(wait)
     assert last_exc is not None
     raise last_exc
-
-
-async def create_whiteboard_from_layout(user_id: str, title: str, layout: list) -> str | None:
-    """以 layout 陣列建立白板與 notes，回傳新 whiteboard id；失敗回 None。"""
-    if not isinstance(layout, list) or not layout:
-        return None
-    try:
-        wb_res = await sb_execute(
-            lambda: supabase.table("whiteboards").insert({
-                "user_id": user_id,
-                "title": (title or "未命名白板").strip() or "未命名白板",
-            }).execute()
-        )
-        wb_rows = wb_res.data or []
-        if not wb_rows:
-            return None
-        wb_id = wb_rows[0]["id"]
-
-        type_dims = {
-            "main":    (260, 160),
-            "chapter": (220, 140),
-            "detail":  (180, 120),
-        }
-        note_rows = []
-        for item in layout:
-            if not isinstance(item, dict):
-                continue
-            t = (item.get("type") or "detail").lower()
-            w, h = type_dims.get(t, (200, 150))
-            note_rows.append({
-                "user_id": user_id,
-                "whiteboard_id": wb_id,
-                "content": str(item.get("content", ""))[:2000],
-                "pos_x": float(item.get("x", 0) or 0),
-                "pos_y": float(item.get("y", 0) or 0),
-                "width": w,
-                "height": h,
-            })
-        if note_rows:
-            await sb_execute(
-                lambda: supabase.table("notes").insert(note_rows).execute()
-            )
-        return wb_id
-    except Exception as e:
-        print(f"⚠️ 建立白板失敗：{e}")
-        return None
 
 
 async def upload_to_gemini(file: UploadFile | None):
@@ -452,6 +453,7 @@ async def chat_endpoint(
 ):
     """階段一：與課程顧問聊天（串流，可選擇附加檔案）"""
     check_rate_limit(user.id, "chat")
+    # 公測期間：開放所有已登入使用者附檔，無需 Premium 檢查
     try:
         try:
             parsed_messages = [ChatMessage(**m) for m in json.loads(messages)]
@@ -537,13 +539,15 @@ async def delete_course(course_id: str, user=Depends(get_current_user)):
         raise
 
 
-@app.post("/api/courses/{course_id}/to-whiteboard")
-async def course_to_whiteboard(course_id: str, user=Depends(get_current_user)):
-    """從已存在的課程內容（course_data.whiteboard_layout）建立一個新的白板。"""
+@app.post("/api/courses/{course_id}/to-note")
+async def course_to_note(course_id: str, user=Depends(get_current_user)):
+    """把課程講義交給 Gemini 萃取成「重點筆記」，再以 document 模式存入 whiteboards。
+    不再直接複製 markdown，而是 AI 整理後的精華。"""
+    await require_premium(user.id, "PREMIUM_FEATURE_WHITEBOARD")
     try:
         res = await sb_execute(
             lambda: supabase.table("courses")
-                .select("course_title, course_data")
+                .select("course_title, markdown")
                 .eq("id", course_id)
                 .eq("user_id", user.id)
                 .limit(1)
@@ -552,22 +556,65 @@ async def course_to_whiteboard(course_id: str, user=Depends(get_current_user)):
         rows = res.data or []
         if not rows:
             raise HTTPException(status_code=404, detail="Course not found")
-        course_data_ = rows[0].get("course_data") or {}
-        layout = course_data_.get("whiteboard_layout") or []
-        if not isinstance(layout, list) or not layout:
-            raise HTTPException(status_code=400, detail="此課程沒有 whiteboard_layout，無法生成白板")
 
-        wb_id = await create_whiteboard_from_layout(
-            user_id=user.id,
-            title=rows[0].get("course_title", ""),
-            layout=layout,
+        title = (rows[0].get("course_title") or "").strip() or "未命名筆記"
+        markdown = rows[0].get("markdown") or ""
+        if not markdown.strip():
+            raise HTTPException(status_code=400, detail="此課程沒有可萃取的內容")
+
+        # 交給 Gemini 萃取重點。用 model_text（純文字）而非 model_json。
+        summary_prompt = (
+            "你是一位專業的助教。請將以下課程講義濃縮成條理分明的「重點筆記」。"
+            "請大量使用 Markdown 的列點（Bullet points）、粗體來標示關鍵字，"
+            "並幫忙整理出「課後複習重點」與「核心概念懶人包」。"
+            "請直接輸出 Markdown 純文字，不要使用 ```markdown 標籤包覆。"
+            f"講義內容：\n{markdown}"
         )
-        if not wb_id:
-            raise HTTPException(status_code=500, detail="建立白板失敗")
-        return {"whiteboard_id": wb_id}
+        try:
+            resp = await gemini_call(
+                lambda: model_text.generate_content_async(
+                    summary_prompt,
+                    request_options={"timeout": 180},
+                ),
+            )
+        except (google_exceptions.RetryError, google_exceptions.ServiceUnavailable,
+                google_exceptions.DeadlineExceeded, google_exceptions.ResourceExhausted) as e:
+            logger.warning(f"[to-note] Gemini busy: {type(e).__name__}: {e}")
+            raise HTTPException(
+                status_code=503,
+                detail="模型服務目前繁忙或暫時不可用，請稍後再試。",
+            )
+        notes_md = (resp.text or "").strip()
+
+        # 清掉模型可能自帶的 ```markdown ... ``` 包覆（即使提示要求過也常常還是會包）
+        if notes_md.startswith("```"):
+            # 砍掉開頭的 ```xxx\n
+            first_newline = notes_md.find("\n")
+            if first_newline != -1:
+                notes_md = notes_md[first_newline + 1:]
+            # 砍掉結尾的 ```
+            if notes_md.rstrip().endswith("```"):
+                notes_md = notes_md.rstrip()[:-3].rstrip()
+        notes_md = notes_md.strip()
+
+        if not notes_md:
+            raise HTTPException(status_code=502, detail="AI 無法產生重點筆記，請稍後重試")
+
+        ins = await sb_execute(
+            lambda: supabase.table("whiteboards").insert({
+                "user_id": user.id,
+                "title": title,
+                "mode": "document",
+                "document_content": notes_md,
+            }).execute()
+        )
+        new_rows = ins.data or []
+        if not new_rows:
+            raise HTTPException(status_code=500, detail="建立筆記失敗")
+        return {"whiteboard_id": new_rows[0]["id"]}
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         raise
 
 
@@ -593,11 +640,12 @@ async def get_course(course_id: str, user=Depends(get_current_user)):
         raise
 
 
-FREE_COURSE_LIMIT = 3
+FREE_COURSE_LIMIT = 5
 
 
 async def get_user_plan(user_id: str) -> dict:
-    """回傳 { is_premium, course_count, free_limit }"""
+    """回傳 { is_premium, course_count, free_limit }。course_count 只算「本月（台北時區）」新生成的課程，
+    每個月 1 號 00:00 (TPE) 重新計數。"""
     is_premium = False
     try:
         prof_res = await sb_execute(
@@ -609,9 +657,19 @@ async def get_user_plan(user_id: str) -> dict:
     except Exception as e:
         print(f"[Plan] 查詢 profile 失敗：{e}")
 
+    # 本月第一天 00:00 (TPE) 的 ISO 字串。created_at 是 timestamptz，Postgres 會自動處理時區轉換。
+    tpe = timezone(timedelta(hours=8))
+    month_start_iso = datetime.now(tpe).replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    ).isoformat()
+
     try:
         c_res = await sb_execute(
-            lambda: supabase.table("courses").select("id").eq("user_id", user_id).execute()
+            lambda: supabase.table("courses")
+                .select("id")
+                .eq("user_id", user_id)
+                .gte("created_at", month_start_iso)
+                .execute()
         )
         course_count = len(c_res.data or [])
     except Exception as e:
@@ -619,6 +677,11 @@ async def get_user_plan(user_id: str) -> dict:
         course_count = 0
 
     return {"is_premium": is_premium, "course_count": course_count, "free_limit": FREE_COURSE_LIMIT}
+
+
+async def require_premium(user_id: str, feature_code: str) -> None:
+    """公測期間：所有已驗證使用者皆視為 Premium，直接放行。"""
+    return
 
 
 @app.get("/api/user/plan")
@@ -636,10 +699,7 @@ async def generate_course(
 ):
     """階段二：依照使用者填寫的課綱與風格，正式生成課程與助教向量庫（可附參考檔案 / YouTube 影片）"""
     check_rate_limit(user.id, "generate_course")
-    # --- 額度檢查 ---
-    plan = await get_user_plan(user.id)
-    if not plan["is_premium"] and plan["course_count"] >= FREE_COURSE_LIMIT:
-        raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
+    # 公測期間：移除免費版課程數量限制與附檔限制，對所有已登入使用者開放
 
     try:
         # 1. 定義授課風格指南
@@ -652,25 +712,9 @@ async def generate_course(
         current_style = style_guide.get(teaching_style, style_guide["條理"])
 
         # 2. 若有附 YouTube 網址，抓字幕作為額外參考（最多 ~20000 字避免 token 超載）
-        video_context = ""
-        if video_url:
-            video_id = extract_video_id(video_url)
-            if video_id:
-                transcript = await get_youtube_transcript(video_id)
-                if transcript:
-                    video_context = transcript[:20000]
-                else:
-                    print(f"[YouTube] 影片 {video_id} 無可用字幕或抓取失敗，略過。")
-            else:
-                print(f"[YouTube] 無法解析網址 Video ID：{video_url}")
+        # 公測期間：所有已登入使用者皆可使用 YouTube 字幕功能
 
-        video_block = (
-            f"\n        【YouTube 影片逐字稿】（重要參考資料，請依其實際內容豐富課程細節）：\n"
-            f"        {video_context}\n"
-            if video_context else ""
-        )
-
-        # 3. 先向 Tavily 搜尋最新網路資料
+        # 2. 先向 Tavily 搜尋最新網路資料
         # 優先用「主題：」那行作為 query，否則用整段課綱
         query_source = syllabus.strip()
         first_line = query_source.splitlines()[0] if query_source else ""
@@ -697,8 +741,32 @@ async def generate_course(
         except Exception as tav_e:
             print(f"Tavily 搜尋失敗（不中斷課程生成）：{tav_e}")
 
+        # 給 Gemini 的「可用網址清單」：先放 Tavily 結果，YouTube 字幕成功取得後再 append video_url。
+        # 這樣模型才看得到 YouTube 網址當候選，並能放進 references。
+        all_reference_urls = tavily_urls.copy()
+
+        # 3. 若有附 YouTube 網址，抓字幕作為額外參考（最多 ~20000 字避免 token 超載）
+        video_context = ""
+        if video_url:
+            video_id = extract_video_id(video_url)
+            if video_id:
+                transcript = await get_youtube_transcript(video_id)
+                if transcript:
+                    video_context = transcript[:20000]
+                    all_reference_urls.append(video_url)
+                else:
+                    print(f"[YouTube] 影片 {video_id} 無可用字幕或抓取失敗，略過。")
+            else:
+                print(f"[YouTube] 無法解析網址 Video ID：{video_url}")
+
+        video_block = (
+            f"\n        【YouTube 影片逐字稿】（重要參考資料，請依其實際內容豐富課程細節）：\n"
+            f"        {video_context}\n"
+            if video_context else ""
+        )
+
         # 4. 組裝給 Gemini 的 Prompt
-        url_list_text = "\n".join(f"- {u}" for u in tavily_urls) if tavily_urls else "（無）"
+        url_list_text = "\n".join(f"- {u}" for u in all_reference_urls) if all_reference_urls else "（無）"
         final_prompt = f"""
         你是一位專業的課程講師。請依照以下【指定課綱】與【授課風格】撰寫課程。
         絕對遵守 JSON 格式輸出。不要包含任何 Markdown 標籤（如 ```json）。
@@ -714,16 +782,8 @@ async def generate_course(
 
         【可用網址清單】（你必須從中挑選至少一個你實際參考的 URL 放入 references 欄位）：
         {url_list_text}
+        如果清單中包含 YouTube 網址，且你有參考其逐字稿，請務必將該 YouTube 網址包含在 references 陣列中。
 {video_block}
-        【白板佈局要求】：
-        請額外在 JSON 根部新增一個 whiteboard_layout 欄位，**這是必填**，用來讓學生一鍵展開成心智圖／流程圖型的白板。
-        格式必須是陣列，元素為物件：[{{"content": "字串摘要", "x": 數字, "y": 數字, "type": "main" | "chapter" | "detail"}}]
-        - content：該張卡片上要顯示的文字（標題或短摘要，避免太長）
-        - x, y：卡片左上角座標（像素）。請使用 0-900 的 x 範圍與 0-600 的 y 範圍
-        - type："main"（主題中心）、"chapter"（章節標題）、"detail"（細節、重點、要點）
-        請根據課程內容規劃 8~20 張卡片，呈現邏輯清晰的架構（例如中間放主題、上下左右分枝放章節、章節旁放細節）。
-        絕對不可省略此欄位。
-
         【視覺化要求】：
         為了讓課程更生動，請在適當的段落加入視覺輔助：
         - 圖表與關係圖：若遇到流程、架構或比較，請務必使用 Mermaid.js 語法（以 ```mermaid 開頭的程式碼區塊）來繪製圖表。
@@ -769,13 +829,33 @@ async def generate_course(
         elif clean_json.startswith("```"):
             clean_json = clean_json.split("```")[1].split("```")[0].strip()
 
-        course_data = json.loads(clean_json)
+        try:
+            course_data = json.loads(clean_json)
+        except json.JSONDecodeError as je:
+            # Gemini 雖然設了 response_mime_type=application/json 但偶爾還是會吐出帶語法錯誤的 JSON
+            # （例如長文 array 漏逗號）。轉成 502 給前端顯示友善訊息，並把原文記到 log 以便除錯。
+            logger.warning(f"[generate_course] Gemini 回傳無效 JSON：{je}")
+            logger.warning(f"[generate_course] Raw output（前 1500 字）：{clean_json[:1500]}")
+            raise HTTPException(
+                status_code=502,
+                detail="AI 回應格式錯誤，請重新生成（這通常是模型一時抽風，再試一次就好）。",
+            )
 
         # 保底：若 Gemini 沒給 references 或給空陣列，回填 Tavily 的 URL
         existing_refs = course_data.get("references")
-        if (not isinstance(existing_refs, list) or not existing_refs) and tavily_urls:
-            print("⚠️ Gemini 未輸出 references，回填 Tavily URL 作為保底。")
-            course_data["references"] = tavily_urls
+        if (not isinstance(existing_refs, list) or not existing_refs) and all_reference_urls:
+            print("⚠️ Gemini 未輸出 references，回填 Tavily + YouTube URL 作為保底。")
+            course_data["references"] = all_reference_urls
+
+        # 強制防呆：先確保 references 是合法 list；再檢查 YouTube 網址。
+        # 即使 Gemini 只回了 Tavily 那幾條而漏了 YouTube，只要我們前面確實抓到字幕，
+        # 就強制 append 進去——不依賴模型自律。
+        # 用 video_context 作為「字幕成功取得」的信號（成功時被指派為 transcript[:20000]，否則保持空字串）。
+        if not isinstance(course_data.get("references"), list):
+            course_data["references"] = []
+        if video_url and video_context and video_url not in course_data["references"]:
+            print(f"⚠️ Gemini 漏掉 YouTube 網址，強制補回：{video_url}")
+            course_data["references"].append(video_url)
 
         # 6. 組裝 Markdown 講義
         md_export = f"# {course_data.get('course_title', '')}\n\n## 課程前言\n{course_data.get('introduction', '')}\n\n"
@@ -852,18 +932,10 @@ async def generate_course(
             except Exception as db_e:
                 print(f"⚠️ 寫入 course_chunks 失敗：{db_e}")
 
-        # 10. 自動依 whiteboard_layout 建立白板（若課程寫入失敗就跳過，避免孤兒白板）
-        whiteboard_id = None
-        if course_id:
-            whiteboard_id = await create_whiteboard_from_layout(
-                user_id=user.id,
-                title=course_data.get("course_title", ""),
-                layout=course_data.get("whiteboard_layout") or [],
-            )
-
+        # 不再於課程生成後自動建立白板/筆記。
+        # 使用者要產生筆記時，透過 /api/courses/{id}/to-note 端點手動觸發。
         return {
             "course_id": course_id,
-            "whiteboard_id": whiteboard_id,
             "course_data": course_data,
             "markdown": md_export,
         }
@@ -883,9 +955,529 @@ async def generate_course(
         raise
 
 
+@app.post("/api/generate-plan", response_model=LearningPlanResponse)
+async def generate_learning_plan(
+    payload: LearningPlanRequest,
+    user=Depends(get_current_user),
+):
+    """生成 4~6 階段的完整學習計畫藍圖。
+    用法：使用者輸入主題（例：『居家增肌』），回傳循序漸進的多階段藍圖。"""
+    check_rate_limit(user.id, "generate_plan")
+
+    topic = payload.topic.strip()
+    if not topic:
+        raise HTTPException(status_code=400, detail="topic 不可為空")
+    if len(topic) > 200:
+        # 防止使用者把長文本當主題塞進來
+        raise HTTPException(status_code=400, detail="topic 過長，請限制在 200 字以內")
+
+    prompt = f"""
+    你是一位專業的課程規劃師。請依照使用者輸入的主題，設計一份循序漸進的完整學習計畫，
+    並為每個階段挑出最值得學習的單堂課程（每階段 1~4 堂）。
+
+    【主題】：{topic}
+
+    === 輸出規範（強制） ===
+    - 必須輸出一個 JSON 物件，包含兩個欄位：
+        - topic (string)：直接放使用者輸入的主題。
+        - steps (陣列)：**長度必須是 4 到 6 個元素**，太少或太多都不符規範。
+    - 每個 step 物件必須有四個欄位：
+        - step_number (整數)：從 1 開始，逐一遞增（1, 2, 3...）。
+        - title (string)：該階段的核心目標，建議 8~15 字。
+        - description (string)：120~200 字的具體說明，包含「建議做法、可參考的資源類型、預期成果」。
+        - suggested_courses (陣列)：**長度必須是 1 到 4 個元素**。每個元素是該階段最值得開設的一堂課，並需確保各課程之間彼此互補、不重複。
+    - 每個 suggested_courses 元素必須有兩個欄位（**course_id 不要填，後端會補**）：
+        - title (string)：課程標題，10~25 字，具體可教學。
+        - description (string)：60~120 字，說明這堂課要學什麼、學完能做什麼。
+    - 階段必須循序漸進、邏輯連貫，從基礎到進階；suggested_courses 在同一階段內也要有教學順序感。
+    - 不要包含 ```json 等 Markdown 標籤，直接輸出 JSON。
+
+    === 範例（僅供格式參考，請依實際主題重新撰寫）===
+    {{
+      "topic": "{topic}",
+      "steps": [
+        {{
+          "step_number": 1,
+          "title": "...",
+          "description": "...",
+          "suggested_courses": [
+            {{"title": "...", "description": "..."}},
+            {{"title": "...", "description": "..."}}
+          ]
+        }}
+      ]
+    }}
+    """
+
+    try:
+        resp = await gemini_call(
+            lambda: model_json.generate_content_async(
+                prompt,
+                request_options={"timeout": 120},
+            ),
+        )
+    except (google_exceptions.RetryError, google_exceptions.ServiceUnavailable,
+            google_exceptions.DeadlineExceeded, google_exceptions.ResourceExhausted) as e:
+        logger.warning(f"[generate_plan] Gemini busy: {type(e).__name__}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="模型服務目前繁忙或暫時不可用，請稍後再試。",
+        )
+
+    raw = (resp.text or "").strip()
+    # 防呆：清掉 Gemini 偶爾還是會包的 ```json ... ```
+    if raw.startswith("```"):
+        first_nl = raw.find("\n")
+        if first_nl != -1:
+            raw = raw[first_nl + 1:]
+        if raw.rstrip().endswith("```"):
+            raw = raw.rstrip()[:-3].rstrip()
+    raw = raw.strip()
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as je:
+        logger.warning(f"[generate_plan] Invalid JSON: {je}")
+        logger.warning(f"[generate_plan] Raw（前 500 字）：{raw[:500]}")
+        raise HTTPException(
+            status_code=502,
+            detail="AI 回應格式錯誤，請重新生成。",
+        )
+
+    # 後端統一補上 plan_id 與每個 suggested_course 的 course_id（UUID）。
+    # 不依賴 Gemini 生 unique 字串，避免重複/碰撞。
+    data["plan_id"] = uuid.uuid4().hex
+    for step in data.get("steps") or []:
+        for course in step.get("suggested_courses") or []:
+            course.setdefault("course_id", uuid.uuid4().hex)
+            course.setdefault("status", "pending")
+
+    # 用 Pydantic 驗證結構（型別、必填欄位）
+    try:
+        plan = LearningPlanResponse(**data)
+    except Exception as ve:
+        logger.warning(f"[generate_plan] Validation error: {ve}")
+        raise HTTPException(
+            status_code=502,
+            detail="AI 回應結構不符規範，請重新生成。",
+        )
+
+    # 步驟數量範圍只做 log，不直接失敗，避免讓使用者重試一次純粹只因為模型多/少 1 步
+    if not (4 <= len(plan.steps) <= 6):
+        logger.warning(f"[generate_plan] 步驟數不在 4~6 範圍：{len(plan.steps)}")
+
+    # 寫入 Supabase：失敗只 log，不中斷回應（與 generate_course 的容錯風格一致）
+    try:
+        await sb_execute(
+            lambda: supabase.table("learning_plans").insert({
+                "id": plan.plan_id,
+                "user_id": user.id,
+                "topic": plan.topic,
+            }).execute()
+        )
+        step_rows = [
+            {
+                "plan_id": plan.plan_id,
+                "step_number": s.step_number,
+                "title": s.title,
+                "description": s.description,
+                "suggested_courses": [c.model_dump() for c in s.suggested_courses],
+            }
+            for s in plan.steps
+        ]
+        if step_rows:
+            await sb_execute(
+                lambda: supabase.table("plan_steps").insert(step_rows).execute()
+            )
+    except Exception as db_e:
+        logger.warning(f"⚠️ 寫入 learning_plans / plan_steps 失敗：{db_e}")
+
+    return plan
+
+
+@app.get("/api/get-user-plans")
+async def get_user_plans(
+    user=Depends(get_current_user),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    """讀取當前使用者的所有歷史學習計畫（含每個階段）。
+    額外做的事：透過 courses.plan_course_id 反查每個 suggested_course 是否已被生成過，
+    將 status 自動設為 'completed' 並附上 db_course_id，前端就能直接打開課程畫面。"""
+    try:
+        res = await sb_execute(
+            lambda: supabase.table("learning_plans")
+                .select(
+                    "id, topic, created_at, "
+                    "plan_steps(step_number, title, description, suggested_courses)"
+                )
+                .eq("user_id", user.id)
+                .order("created_at", desc=True)
+                .range(offset, offset + limit - 1)
+                .execute()
+        )
+        rows = res.data or []
+    except Exception as e:
+        logger.exception("[get_user_plans] 讀取失敗")
+        raise HTTPException(status_code=500, detail=f"讀取學習計畫失敗：{e}")
+
+    # 蒐集這批 plan 涉及的所有 plan_course_id，一次性反查 courses 表
+    all_pcids: set[str] = set()
+    for p in rows:
+        for step in p.get("plan_steps") or []:
+            for c in step.get("suggested_courses") or []:
+                cid = (c or {}).get("course_id")
+                if isinstance(cid, str) and cid:
+                    all_pcids.add(cid)
+
+    pcid_to_db_id: dict[str, str] = {}
+    if all_pcids:
+        try:
+            courses_res = await sb_execute(
+                lambda: supabase.table("courses")
+                    .select("id, plan_course_id")
+                    .eq("user_id", user.id)
+                    .in_("plan_course_id", list(all_pcids))
+                    .execute()
+            )
+            for row in courses_res.data or []:
+                pcid = row.get("plan_course_id")
+                db_id = row.get("id")
+                if pcid and db_id:
+                    pcid_to_db_id[pcid] = db_id
+        except Exception as ce:
+            # 反查失敗不致命：就退化成「全部 pending」，使用者點下去會重新生成
+            logger.warning(f"[get_user_plans] courses 反查 plan_course_id 失敗：{ce}")
+
+    result = []
+    for p in rows:
+        raw_steps = p.get("plan_steps") or []
+        # plan_steps join 出來順序不保證，前端依賴 step_number 排序
+        sorted_steps = sorted(raw_steps, key=lambda s: s.get("step_number") or 0)
+        steps_out = []
+        for s in sorted_steps:
+            sc_out = []
+            for c in s.get("suggested_courses") or []:
+                if not isinstance(c, dict):
+                    continue
+                pcid = c.get("course_id")
+                db_id = pcid_to_db_id.get(pcid) if pcid else None
+                sc_out.append({
+                    "course_id": pcid,
+                    "title": c.get("title", ""),
+                    "description": c.get("description", ""),
+                    "status": "completed" if db_id else "pending",
+                    # 給前端「查看課程」用；pending 的就不存在
+                    "db_course_id": db_id,
+                })
+            steps_out.append({
+                "step_number": s.get("step_number"),
+                "title": s.get("title", ""),
+                "description": s.get("description", ""),
+                "suggested_courses": sc_out,
+            })
+        result.append({
+            "plan_id": p["id"],
+            "topic": p["topic"],
+            "created_at": p["created_at"],
+            "steps": steps_out,
+        })
+    return result
+
+
+@app.delete("/api/learning-plans/{plan_id}")
+async def delete_learning_plan(plan_id: str, user=Depends(get_current_user)):
+    """刪除計畫（plan_steps 透過 FK CASCADE 自動清除）。不會動到該計畫已生成的單堂課程。"""
+    try:
+        res = await sb_execute(
+            lambda: supabase.table("learning_plans")
+                .delete()
+                .eq("id", plan_id)
+                .eq("user_id", user.id)
+                .execute()
+        )
+        rows = res.data or []
+        if not rows:
+            raise HTTPException(status_code=404, detail="Plan not found")
+        return {"ok": True, "id": plan_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("[delete_learning_plan] 失敗")
+        raise HTTPException(status_code=500, detail=f"刪除失敗：{e}")
+
+
+@app.post("/api/generate-sub-course")
+async def generate_sub_course(
+    payload: SubCourseRequest,
+    user=Depends(get_current_user),
+):
+    """為學習計畫中的某一階段子課程生成完整講義 —— 與 /api/generate-course 同等強度
+    （Tavily 搜尋、寫入 courses、寫入 course_chunks 供 TA RAG），差別只在 prompt 多帶
+    「全計畫脈絡」要求 AI 維持階段間連貫性。"""
+    # 與一般課程共用 rate-limit 桶（每小時 5 次）；公測期間移除月課程數量限制
+    check_rate_limit(user.id, "generate_course")
+
+    plan_course_id = (payload.course_id or "").strip()
+    course_title = (payload.course_title or "").strip()
+    current_step_title = (payload.current_step_title or "").strip()
+
+    if not plan_course_id or not course_title or not current_step_title:
+        raise HTTPException(
+            status_code=400,
+            detail="course_id / course_title / current_step_title 皆為必填",
+        )
+
+    plan_ctx = payload.full_plan_context or {}
+    topic = (plan_ctx.get("topic") or "").strip() or "未命名主題"
+    steps_ctx = plan_ctx.get("steps") or []
+    if not isinstance(steps_ctx, list):
+        steps_ctx = []
+
+    # 1) 從計畫脈絡裡找出當前 step / sub-course 的描述（為 prompt 用）
+    current_step_number: int | None = None
+    current_step_description = ""
+    current_course_description = ""
+    for step in steps_ctx:
+        if not isinstance(step, dict):
+            continue
+        if (step.get("title") or "").strip() == current_step_title:
+            current_step_number = step.get("step_number")
+            current_step_description = step.get("description") or ""
+            for course in step.get("suggested_courses") or []:
+                if not isinstance(course, dict):
+                    continue
+                if course.get("course_id") == plan_course_id:
+                    current_course_description = course.get("description") or ""
+                    break
+            break
+
+    # 2) 全計畫摘要（給 AI 讀）—— 壓成純文字而非 JSON，避免被誤認為輸出 schema
+    plan_summary_lines: list[str] = []
+    for step in steps_ctx:
+        if not isinstance(step, dict):
+            continue
+        sn = step.get("step_number", "?")
+        st = (step.get("title") or "").strip()
+        sd = (step.get("description") or "").strip()
+        plan_summary_lines.append(f"  - 第 {sn} 階段：{st}\n      {sd}")
+        sub_titles = []
+        for course in step.get("suggested_courses") or []:
+            if isinstance(course, dict) and course.get("title"):
+                sub_titles.append(course["title"])
+        if sub_titles:
+            plan_summary_lines.append(f"      子課程：{'、'.join(sub_titles)}")
+    plan_summary = "\n".join(plan_summary_lines) or "（無階段資料）"
+
+    step_label = (
+        f"第 {current_step_number} 階段【{current_step_title}】"
+        if current_step_number is not None
+        else f"【{current_step_title}】階段"
+    )
+
+    # 3) Tavily 搜尋網路最新資料（與 /api/generate-course 同邏輯，用課程標題當 query）
+    tavily_context_block = "（本次未取得網路參考資料）"
+    tavily_urls: list[str] = []
+    try:
+        # 把主題與課程標題串起來，避免標題太短查到無關結果
+        tavily_query = f"{topic} {course_title}".strip()[:300]
+        tavily_result = await tavily_client.search(
+            query=tavily_query,
+            search_depth="basic",
+            max_results=5,
+        )
+        hits = tavily_result.get("results", []) if isinstance(tavily_result, dict) else []
+        if hits:
+            tavily_context_block = "\n\n".join(
+                f"[{i+1}] {h.get('title','(無標題)')}\nURL: {h.get('url','')}\n內容摘要：{h.get('content','')}"
+                for i, h in enumerate(hits)
+            )
+            tavily_urls = [h.get("url", "") for h in hits if h.get("url")]
+    except Exception as tav_e:
+        print(f"Tavily 搜尋失敗（不中斷課程生成）：{tav_e}")
+
+    url_list_text = "\n".join(f"- {u}" for u in tavily_urls) if tavily_urls else "（無）"
+
+    # 4) 組 prompt：計畫脈絡 + 連貫性硬性要求 + Tavily 網路資料 + 視覺要求 + 輸出 schema
+    prerequisite_clause = (
+        f"前面階段（1 ~ {current_step_number - 1}）已涵蓋的內容請當作學習者已具備的基礎，不要再從零講起。"
+        if isinstance(current_step_number, int) and current_step_number > 1
+        else "這是第 1 階段，請從入門概念開始。"
+    )
+    final_prompt = f"""
+    你目前正在為一個名為【{topic}】的完整學習計畫，生成其中一堂單堂課程。
+    當前課程是 {step_label} 底下的【{course_title}】。
+
+    絕對遵守 JSON 格式輸出。不要包含任何 Markdown 標籤（如 ```json）。
+
+    === 完整學習計畫脈絡（請完整讀完並理解前後階段） ===
+{plan_summary}
+
+    === 當前階段描述 ===
+    {current_step_description}
+
+    === 當前課程描述 ===
+    {current_course_description}
+
+    === 嚴格要求 — 計畫連貫性（違反就重寫）===
+    1. 深淺度：當前是 {step_label}。{prerequisite_clause}
+    2. 術語：用詞、命名、技術棧、表達風格必須與前置階段（如有）一致。
+    3. 範圍邊界：絕對不可講到後面階段才應出現的進階內容；該預留的就要預留，必要時可以提一句「這部分留到第 N 階段討論」。
+    4. 不重複：不要重複已經在其他階段出現過的概念，可以引用但不要重複教學。
+
+    === 授課風格 ===
+    請以條理分明、實作導向的方式講解，多列點、多範例。
+
+    === 最新網路參考資料 ===
+    {tavily_context_block}
+
+    === 可用網址清單（你必須從中挑選至少一個你實際參考的 URL 放入 references 欄位）===
+    {url_list_text}
+
+    === 視覺化要求 ===
+    - 圖表與關係圖：流程、架構或比較請使用 Mermaid.js（以 ```mermaid 開頭的程式碼區塊）。節點文字若含空白或特殊符號請用雙引號包起來，節點 ID 只用英數字。優先使用 `graph TD`、`flowchart LR` 或 `mindmap`。
+    - 情境配圖：每個主要章節的開頭或需要具體畫面的地方插入 1~2 張情境圖片，使用：
+      ![圖片替代文字](https://image.pollinations.ai/prompt/{{用英文精準描述圖片畫面,以逗號分隔}}?width=800&height=400&nologo=true)
+    這些視覺化元素請放進 modules 的 detailed_content 欄位（仍為 Markdown 字串）。
+
+    === 輸出格式（強制，所有欄位都不可省略）===
+    - course_title: string（請使用「{course_title}」或非常相近的標題）
+    - learning_objectives: string 或 string 陣列
+    - introduction: string（含「在此計畫中的位置」說明）
+    - modules: 陣列（**長度 2~4**），每個元素含 module_title (string), detailed_content (string), key_takeaways (string 或 string 陣列)
+    - conclusion: string
+    - next_learning_steps: string（請呼應計畫中的下一階段或下一堂課，做承接）
+    - references: string 陣列。**必填**，請從上方【可用網址清單】中挑出實際參考的 URL（通常 2~5 個），照原樣放入；除非清單為空才能回傳空陣列。
+    """
+
+    # 5) 呼叫 Gemini 生成
+    try:
+        raw_response_obj = await gemini_call(
+            lambda: model_json.generate_content_async(
+                final_prompt,
+                request_options={"timeout": 180},
+            ),
+        )
+        raw_response = raw_response_obj.text
+    except (google_exceptions.RetryError, google_exceptions.ServiceUnavailable,
+            google_exceptions.DeadlineExceeded, google_exceptions.ResourceExhausted) as e:
+        logger.warning(f"[generate_sub_course] Gemini busy: {type(e).__name__}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="模型服務目前繁忙或暫時不可用，請稍後再試。",
+        )
+
+    # 6) 清 JSON & 解析（與 generate_course 同邏輯）
+    clean_json = (raw_response or "").strip()
+    if clean_json.startswith("```json"):
+        clean_json = clean_json.split("```json")[1].split("```")[0].strip()
+    elif clean_json.startswith("```"):
+        clean_json = clean_json.split("```")[1].split("```")[0].strip()
+
+    try:
+        course_data = json.loads(clean_json)
+    except json.JSONDecodeError as je:
+        logger.warning(f"[generate_sub_course] Gemini 回傳無效 JSON：{je}")
+        logger.warning(f"[generate_sub_course] Raw output（前 1500 字）：{clean_json[:1500]}")
+        raise HTTPException(
+            status_code=502,
+            detail="AI 回應格式錯誤，請重新生成（這通常是模型一時抽風，再試一次就好）。",
+        )
+
+    # 7) References 保底：Gemini 漏了就回填 Tavily URL
+    existing_refs = course_data.get("references")
+    if (not isinstance(existing_refs, list) or not existing_refs) and tavily_urls:
+        print("⚠️ Gemini 未輸出 references，回填 Tavily URL 作為保底。")
+        course_data["references"] = tavily_urls
+    if not isinstance(course_data.get("references"), list):
+        course_data["references"] = []
+
+    # 8) 組 Markdown（schema 與 generate_course 完全一致）
+    md_export = f"# {course_data.get('course_title', course_title)}\n\n## 課程前言\n{course_data.get('introduction', '')}\n\n"
+    for i, m in enumerate(course_data.get("modules") or []):
+        md_export += f"## 章節 {i+1}：{m.get('module_title', '')}\n\n{m.get('detailed_content', '')}\n\n"
+    md_export += f"## 課程總結\n{course_data.get('conclusion', '')}\n\n"
+    md_export += f"## 下一步的學習建議\n{course_data.get('next_learning_steps', '')}\n\n"
+    references = course_data.get("references") or []
+    if isinstance(references, list) and references:
+        md_export += "## 參考資料\n"
+        for url in references:
+            if isinstance(url, str) and url.strip():
+                md_export += f"- [{url}]({url})\n"
+        md_export += "\n"
+
+    # 9) 切塊 + 並行 embedding（TA RAG 必須）
+    chunks = split_into_chunks(md_export, target_size=500, max_size=800)
+
+    async def get_embedding(text_chunk):
+        try:
+            res = await gemini_call(
+                lambda: genai.embed_content_async(
+                    model="models/gemini-embedding-001",
+                    content=text_chunk,
+                    request_options={"timeout": 60},
+                ),
+            )
+            return {"text": text_chunk, "embedding": res['embedding']}
+        except Exception as emb_e:
+            logger.warning(f"Embedding 錯誤 (段落前20字: {text_chunk[:20]}...): {emb_e}")
+            return None
+
+    embedding_tasks = [get_embedding(c) for c in chunks]
+    embedding_results = await asyncio.gather(*embedding_tasks)
+    ta_db = [res for res in embedding_results if res is not None]
+
+    # 10) 寫入 Supabase courses（失敗不中斷回傳，但前端就拿不到 db course_id 也無法 TA chat）
+    db_course_id: str | None = None
+    try:
+        insert_res = await sb_execute(
+            lambda: supabase.table("courses").insert({
+                "course_title": course_data.get("course_title", course_title),
+                "course_data": course_data,
+                "markdown": md_export,
+                "refs": course_data.get("references") or [],
+                "user_id": user.id,
+                # plan_course_id：把這堂課反綁回 plan，下次載入歷史計畫時 status 才能自動標完成
+                "plan_course_id": plan_course_id,
+            }).execute()
+        )
+        rows = getattr(insert_res, "data", None) or []
+        if rows:
+            db_course_id = rows[0].get("id")
+    except Exception as db_e:
+        print(f"⚠️ 寫入 Supabase courses 失敗（sub-course）：{db_e}")
+
+    # 11) 寫入 course_chunks（TA chat RAG 才能 work）
+    if db_course_id and ta_db:
+        try:
+            chunk_rows = [
+                {
+                    "course_id": db_course_id,
+                    "user_id": user.id,
+                    "text": item["text"],
+                    "embedding": item["embedding"],
+                }
+                for item in ta_db
+            ]
+            await sb_execute(
+                lambda: supabase.table("course_chunks").insert(chunk_rows).execute()
+            )
+        except Exception as db_e:
+            print(f"⚠️ 寫入 course_chunks 失敗（sub-course）：{db_e}")
+
+    # 12) 回傳 —— course_id 用 DB id（前端綁 TA chat 用），多帶 plan_course_id 讓前端標記計畫上的完成狀態
+    return {
+        "course_id": db_course_id,
+        "plan_course_id": plan_course_id,
+        "course_data": course_data,
+        "markdown": md_export,
+    }
+
+
 @app.post("/api/ta-chat")
 async def ta_chat(request: TAChatRequest, user=Depends(get_current_user)):
     """階段三：隨堂 AI 助教問答 (RAG，串流)"""
+    await require_premium(user.id, "PREMIUM_FEATURE_TA_CHAT")
     check_rate_limit(user.id, "ta_chat")
     try:
         top_context = "無參考講義。"
@@ -984,6 +1576,7 @@ async def list_whiteboards(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
+    await require_premium(user.id, "PREMIUM_FEATURE_WHITEBOARD")
     try:
         res = await sb_execute(
             lambda: supabase.table("whiteboards")
@@ -1000,6 +1593,7 @@ async def list_whiteboards(
 
 @app.post("/api/whiteboards")
 async def create_whiteboard(payload: WhiteboardCreate, user=Depends(get_current_user)):
+    await require_premium(user.id, "PREMIUM_FEATURE_WHITEBOARD")
     try:
         row: dict = {"user_id": user.id}
         if payload.title and payload.title.strip():
@@ -1025,6 +1619,7 @@ async def update_whiteboard(
     payload: WhiteboardUpdate,
     user=Depends(get_current_user),
 ):
+    await require_premium(user.id, "PREMIUM_FEATURE_WHITEBOARD")
     update: dict = {}
     if payload.title is not None:
         t = payload.title.strip()
@@ -1064,6 +1659,7 @@ async def update_whiteboard_document(
     user=Depends(get_current_user),
 ):
     """專門更新文字模式的 document_content（BlockNote JSON 字串）。"""
+    await require_premium(user.id, "PREMIUM_FEATURE_WHITEBOARD")
     try:
         res = await sb_execute(
             lambda: supabase.table("whiteboards")
@@ -1084,6 +1680,7 @@ async def update_whiteboard_document(
 
 @app.delete("/api/whiteboards/{whiteboard_id}")
 async def delete_whiteboard(whiteboard_id: str, user=Depends(get_current_user)):
+    await require_premium(user.id, "PREMIUM_FEATURE_WHITEBOARD")
     try:
         # 先抓屬於這個白板、這個使用者的 notes 中有圖片的 URL，才能一併清 Storage
         notes_res = await sb_execute(
@@ -1132,6 +1729,7 @@ async def delete_whiteboard(whiteboard_id: str, user=Depends(get_current_user)):
 @app.get("/api/whiteboards/{whiteboard_id}/bundle")
 async def get_whiteboard_bundle(whiteboard_id: str, user=Depends(get_current_user)):
     """一次取回白板、底下所有 notes 與 connections。"""
+    await require_premium(user.id, "PREMIUM_FEATURE_WHITEBOARD")
     try:
         wb = await sb_execute(
             lambda: supabase.table("whiteboards")
@@ -1367,77 +1965,95 @@ async def delete_note(note_id: str, user=Depends(get_current_user)):
         raise
 
 
-# --- ECPay 綠界金流 ---
+# --- NewebPay 藍新金流 ---
 
-@app.post("/api/create-ecpay-order")
-async def create_ecpay_order(user=Depends(get_current_user)):
-    if not (ECPAY_MERCHANT_ID and ECPAY_HASH_KEY and ECPAY_HASH_IV):
-        raise HTTPException(status_code=500, detail="綠界環境變數未設定完整")
+@app.post("/api/create-newebpay-order")
+async def create_newebpay_order(user=Depends(get_current_user)):
+    _newebpay_require_keys()
 
-    # Taipei time for MerchantTradeDate
     tpe_now = datetime.now(timezone(timedelta(hours=8)))
-    trade_no = "CB" + tpe_now.strftime("%y%m%d%H%M%S") + "".join(
+    # MerchantOrderNo 規範：英數，最長 30 字
+    merchant_order_no = "CB" + tpe_now.strftime("%y%m%d%H%M%S") + "".join(
         random.choices(string.ascii_uppercase + string.digits, k=4)
-    )  # e.g. CB2604201830XXXX (20 chars)
+    )
 
-    params = {
-        "MerchantID": ECPAY_MERCHANT_ID,
-        "MerchantTradeNo": trade_no,
-        "MerchantTradeDate": tpe_now.strftime("%Y/%m/%d %H:%M:%S"),
-        "PaymentType": "aio",
-        "TotalAmount": 300,
-        "TradeDesc": "CourseBuilder Pro Subscription",
-        "ItemName": "專業版 AI 課程一個月",
-        "ReturnURL": ECPAY_RETURN_URL,
-        "ClientBackURL": ECPAY_CLIENT_BACK_URL,
-        "ChoosePayment": "Credit",
-        "EncryptType": 1,
-        "CustomField1": str(user.id),   # 用來識別使用者
+    order = {
+        "MerchantID": NEWEBPAY_MERCHANT_ID,
+        "RespondType": "JSON",
+        "TimeStamp": str(int(tpe_now.timestamp())),
+        "Version": "2.0",
+        "MerchantOrderNo": merchant_order_no,
+        "Amt": 300,
+        "ItemDesc": "專業版 AI 課程",
+        "Email": getattr(user, "email", "") or "",
+        # NotifyURL 是 server-to-server 回呼，會更新 is_premium；
+        # ReturnURL 是使用者付款成功後的瀏覽器導回頁面，先用同一個 URL 簡化設定。
+        "NotifyURL": NEWEBPAY_RETURN_URL,
+        "Custom1": str(user.id),
     }
-    params["CheckMacValue"] = ecpay_check_mac_value(params)
-    # 讓前端拿到正確的 AIO 網址，不要在前端寫死測試/正式 URL
-    return {"action_url": ECPAY_AIO_URL, "params": params}
+    trade_info = newebpay_encrypt(order)
+    trade_sha = newebpay_trade_sha(trade_info)
+
+    return {
+        "action_url": NEWEBPAY_URL,
+        "MerchantID": NEWEBPAY_MERCHANT_ID,
+        "TradeInfo": trade_info,
+        "TradeSha": trade_sha,
+        "Version": "2.0",
+    }
 
 
-@app.post("/api/ecpay/webhook")
-async def ecpay_webhook(request: Request):
-    """接收綠界付款結果通知（不經 JWT 驗證）。必須回 '1|OK'。"""
-    # 手動以 UTF-8 解析 form body，避免 Starlette 預設編碼把中文（如 RtnMsg='交易成功'）
-    # 當 Latin-1 讀進來，導致 CheckMacValue 算法與綠界端不一致。
+@app.post("/api/newebpay/webhook")
+async def newebpay_webhook(request: Request):
+    """接收藍新付款結果通知（server-to-server，不經 JWT 驗證）。"""
     raw = await request.body()
     try:
         decoded = raw.decode("utf-8")
     except UnicodeDecodeError:
         decoded = raw.decode("latin-1")
-    data = {k: v for k, v in urllib.parse.parse_qsl(decoded, keep_blank_values=True)}
+    form = {k: v for k, v in urllib.parse.parse_qsl(decoded, keep_blank_values=True)}
 
-    received_mac = data.get("CheckMacValue", "")
+    received_trade_info = form.get("TradeInfo", "")
+    received_trade_sha = form.get("TradeSha", "")
+    if not received_trade_info or not received_trade_sha:
+        logger.warning("[NewebPay] webhook 缺 TradeInfo / TradeSha")
+        return PlainTextResponse("ERR")
+
+    # 1) 驗 TradeSha（防竄改）
     try:
-        expected_mac = ecpay_check_mac_value(data)
-    except Exception as e:
-        print(f"[ECPay] 計算 CheckMacValue 失敗：{e}")
-        return PlainTextResponse("0|ERR")
+        expected_sha = newebpay_trade_sha(received_trade_info)
+    except HTTPException:
+        # 環境變數沒設好就不可能驗證成功，直接回 ERR
+        logger.warning("[NewebPay] HashKey/HashIV 未設定，無法驗 webhook")
+        return PlainTextResponse("ERR")
 
-    if received_mac.upper() != expected_mac.upper():
-        print(f"[ECPay] CheckMacValue mismatch.")
-        print(f"[ECPay]   received = {received_mac}")
-        print(f"[ECPay]   expected = {expected_mac}")
-        # 排序後的欄位方便對照綠界文件自行重算
-        sorted_items = sorted(
-            ((k, v) for k, v in data.items() if k != "CheckMacValue"),
-            key=lambda x: x[0].lower(),
+    if expected_sha != received_trade_sha.upper():
+        logger.warning(
+            f"[NewebPay] TradeSha mismatch: received={received_trade_sha} expected={expected_sha}"
         )
-        print(f"[ECPay]   sorted params = {sorted_items}")
-        return PlainTextResponse("0|ERR")
+        return PlainTextResponse("ERR")
 
-    if data.get("RtnCode") != "1":
-        print(f"付款未成功，RtnCode={data.get('RtnCode')}，MerchantTradeNo={data.get('MerchantTradeNo')}")
-        return PlainTextResponse("1|OK")
+    # 2) 解密 TradeInfo
+    try:
+        info = newebpay_decrypt(received_trade_info)
+    except Exception as e:
+        logger.warning(f"[NewebPay] 解密失敗：{e}")
+        return PlainTextResponse("ERR")
 
-    user_id = data.get("CustomField1")
+    status = info.get("Status")
+    result = info.get("Result") or {}
+    merchant_order_no = result.get("MerchantOrderNo")
+
+    if status != "SUCCESS":
+        logger.info(
+            f"[NewebPay] 付款未成功 status={status} order={merchant_order_no}"
+        )
+        return PlainTextResponse("OK")
+
+    user_id = result.get("Custom1")
     if not user_id:
-        print("⚠️ Webhook 缺 CustomField1 (user_id)")
-        return PlainTextResponse("1|OK")
+        logger.warning("[NewebPay] webhook 缺 Custom1 (user_id)")
+        return PlainTextResponse("OK")
 
     try:
         await sb_execute(
@@ -1447,8 +2063,10 @@ async def ecpay_webhook(request: Request):
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }).execute()
         )
-        print(f"✅ 用戶 {user_id} 升級為 Premium，MerchantTradeNo={data.get('MerchantTradeNo')}")
+        logger.info(
+            f"✅ 用戶 {user_id} 升級為 Premium，MerchantOrderNo={merchant_order_no}"
+        )
     except Exception as e:
-        print(f"⚠️ 更新 profiles 失敗：{e}")
+        logger.warning(f"[NewebPay] 更新 profiles 失敗：{e}")
 
-    return PlainTextResponse("1|OK")
+    return PlainTextResponse("OK")

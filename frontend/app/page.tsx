@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useRef, useEffect, useId, useCallback } from 'react';
+import Link from 'next/link';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import mermaid from 'mermaid';
 import type { User } from '@supabase/supabase-js';
@@ -72,6 +73,35 @@ interface CourseData {
   next_learning_steps: string;
   references?: string[];
 }
+interface SuggestedCourse {
+  course_id: string;
+  title: string;
+  description: string;
+  status: 'pending' | 'generating' | 'completed';
+  // 只有從歷史載入、或剛生成完才會有；指向 courses 表的 PK，TA chat 與 references 都靠它
+  db_course_id?: string;
+}
+interface PlanStep {
+  step_number: number;
+  title: string;
+  description: string;
+  suggested_courses: SuggestedCourse[];
+}
+interface LearningPlanResponse {
+  plan_id: string;
+  topic: string;
+  steps: PlanStep[];
+}
+// 歷史計畫：跟 LearningPlanResponse 同形狀，多個 created_at
+interface HistoryPlan extends LearningPlanResponse {
+  created_at: string;
+}
+interface GeneratedSubCourse {
+  // DB courses 表的真正 id；TA chat 與 references 都綁在這個 id
+  db_course_id: string;
+  course_data: CourseData;
+  markdown: string;
+}
 const INITIAL_CONSULTANT_MSG: Message = {
   role: 'assistant',
   content: '你好，我是課程企劃顧問。你想學習什麼新知識或技能？我們可以先討論一下課綱。',
@@ -126,20 +156,31 @@ export default function CourseBuilder() {
   const [courseId, setCourseId] = useState<string | null>(null);
   const [markdownContent, setMarkdownContent] = useState('');
 
+  // 生成模式：course = 既有單堂課程流程；plan = 新的完整學習計畫
+  const [builderMode, setBuilderMode] = useState<'course' | 'plan'>('course');
+  const [planTopic, setPlanTopic] = useState('');
+  const [learningPlan, setLearningPlan] = useState<LearningPlanResponse | null>(null);
+  // 子課程：plan_course_id → 生成後的 DB id 與內容（plan 是 transient，DB id 是真實 courses 行）
+  const [subCourseStore, setSubCourseStore] = useState<Record<string, GeneratedSubCourse>>({});
+
   // 頂層視圖切換
   const [currentView, setCurrentView] = useState<'courses' | 'whiteboards'>('courses');
   const [selectedWhiteboardId, setSelectedWhiteboardId] = useState<string | null>(null);
 
-  // 當前課程對應的白板（若 generate 有自動產生則存這裡）
-  const [generatedWhiteboardId, setGeneratedWhiteboardId] = useState<string | null>(null);
-
   // 歷史紀錄
   interface HistoryItem { id: string; course_title: string; created_at: string; }
   const [historyCourses, setHistoryCourses] = useState<HistoryItem[]>([]);
+  const [historyPlans, setHistoryPlans] = useState<HistoryPlan[]>([]);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  // 側邊欄頁籤：course = 既有單堂課程歷史；plan = 學習計畫歷史
+  const [historyTab, setHistoryTab] = useState<'course' | 'plan'>('course');
 
   // Auth
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  // 頁面剛載入時無法立即知道有沒有 session，會先 true 顯示載入畫面避免「登入狀態 → 登入頁」的閃爍。
+  const [isAuthChecking, setIsAuthChecking] = useState(true);
+  // 登入頁的「我已閱讀並同意服務條款」勾選狀態。未勾選 → 登入按鈕 disabled。
+  const [agreedToTerms, setAgreedToTerms] = useState(false);
 
   // 使用者方案狀態
   interface UserPlan { is_premium: boolean; course_count: number; free_limit: number; }
@@ -149,7 +190,12 @@ export default function CourseBuilder() {
   const handleSignIn = async () => {
     await supabase.auth.signInWithOAuth({
       provider: 'google',
-      options: { redirectTo: window.location.origin },
+      options: {
+        redirectTo:
+          typeof window !== 'undefined'
+            ? `${window.location.origin}/auth/callback`
+            : undefined,
+      },
     });
   };
 
@@ -162,7 +208,7 @@ export default function CourseBuilder() {
     const headers = await getAuthHeaders();
     if (!headers) { alert('請先登入再升級'); return; }
     try {
-      const res = await fetch(`${API_BASE_URL}/api/create-ecpay-order`, {
+      const res = await fetch(`${API_BASE_URL}/api/create-newebpay-order`, {
         method: 'POST',
         headers,
       });
@@ -170,21 +216,25 @@ export default function CourseBuilder() {
         const detail = await res.json().catch(() => ({}));
         throw new Error(detail.detail || `HTTP ${res.status}`);
       }
-      const { action_url, params }: {
+      const { action_url, MerchantID, TradeInfo, TradeSha, Version }: {
         action_url: string;
-        params: Record<string, string | number>;
+        MerchantID: string;
+        TradeInfo: string;
+        TradeSha: string;
+        Version: string;
       } = await res.json();
 
-      // 動態建立隱藏表單 → submit 跳轉綠界（URL 由後端決定，切換測試/正式環境只要改後端 env）
+      // 動態建立隱藏表單 → submit 跳轉藍新金流（藍新只認這 4 個 input；URL 由後端決定，切換測試/正式環境只要改後端 env）
       const form = document.createElement('form');
       form.method = 'POST';
       form.action = action_url;
       form.style.display = 'none';
-      Object.entries(params).forEach(([k, v]) => {
+      const fields: Record<string, string> = { MerchantID, TradeInfo, TradeSha, Version };
+      Object.entries(fields).forEach(([k, v]) => {
         const input = document.createElement('input');
         input.type = 'hidden';
         input.name = k;
-        input.value = String(v);
+        input.value = v;
         form.appendChild(input);
       });
       document.body.appendChild(form);
@@ -258,12 +308,45 @@ export default function CourseBuilder() {
     }
   }, []);
 
+  const fetchHistoryPlans = useCallback(async () => {
+    const headers = await getAuthHeaders();
+    if (!headers) return;
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/get-user-plans`, { headers });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data: HistoryPlan[] = await res.json();
+      setHistoryPlans(data);
+    } catch (err) {
+      console.error('讀取學習計畫歷史失敗', err);
+    }
+  }, []);
+
+  // 攔截所有會帶付費 gate 的 API：後端回 403 + FREE_LIMIT_REACHED / PREMIUM_FEATURE_* 時自動開 paywall。
+  // 回 true 代表已經處理，呼叫端應儘早 return。用 res.clone() 以免吃掉 body。
+  const openPaywallIfGated = async (res: Response): Promise<boolean> => {
+    if (res.status !== 403) return false;
+    const payload = await res
+      .clone()
+      .json()
+      .catch(() => ({} as { detail?: unknown }));
+    const code = typeof payload?.detail === 'string' ? payload.detail : '';
+    if (code === 'FREE_LIMIT_REACHED' || code.startsWith('PREMIUM_FEATURE_')) {
+      fetchUserPlan();
+      setIsPaywallOpen(true);
+      return true;
+    }
+    return false;
+  };
+
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
       setCurrentUser(data.session?.user ?? null);
+      setIsAuthChecking(false);
     });
+    // onAuthStateChange 也可能搶先觸發（例如 OAuth 剛回來時），兩個 handler 任一個結束都視為檢查完畢。
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, newSession) => {
       setCurrentUser(newSession?.user ?? null);
+      setIsAuthChecking(false);
     });
     return () => { authListener.subscription.unsubscribe(); };
   }, []);
@@ -271,43 +354,39 @@ export default function CourseBuilder() {
   useEffect(() => {
     if (currentUser) {
       fetchHistoryCourses();
+      fetchHistoryPlans();
       fetchUserPlan();
     } else {
       setHistoryCourses([]);
+      setHistoryPlans([]);
       setUserPlan(null);
     }
-  }, [currentUser, fetchHistoryCourses, fetchUserPlan]);
+  }, [currentUser, fetchHistoryCourses, fetchHistoryPlans, fetchUserPlan]);
 
-  const handleConvertToWhiteboard = async () => {
-    // 剛生成的課程：直接用 generate-course 回傳的 whiteboard_id
-    if (generatedWhiteboardId) {
-      setCurrentView('whiteboards');
-      setSelectedWhiteboardId(generatedWhiteboardId);
-      return;
-    }
-    // 歷史課程：呼叫 on-demand 端點建立新白板
+  const handleGenerateTextNote = async () => {
+    // 公測期間：所有已登入使用者皆可使用，後端 /to-note 已移除 require_premium
     if (!courseId) return;
     const headers = await getAuthHeaders();
     if (!headers) return;
     setIsLoading(true);
-    setLoadingText('生成學習白板中...');
+    setLoadingText('AI 助教正在為您萃取課程精華...');
     try {
-      const res = await fetch(`${API_BASE_URL}/api/courses/${courseId}/to-whiteboard`, {
+      const res = await fetch(`${API_BASE_URL}/api/courses/${courseId}/to-note`, {
         method: 'POST',
         headers,
       });
+      if (await openPaywallIfGated(res)) return;
       if (!res.ok) {
         const detail = await res.json().catch(() => ({}));
         throw new Error(detail.detail || `HTTP ${res.status}`);
       }
       const data = await res.json();
-      setGeneratedWhiteboardId(data.whiteboard_id);
       setCurrentView('whiteboards');
       setSelectedWhiteboardId(data.whiteboard_id);
     } catch (err: unknown) {
       console.error(err);
       const msg = err instanceof Error ? err.message : String(err);
-      alert(`轉換失敗：${msg}`);
+      alert(`生成失敗：${msg}`);
     } finally {
       setIsLoading(false);
     }
@@ -348,7 +427,6 @@ export default function CourseBuilder() {
       const data = await res.json();
       setCourseData(data.course_data);
       setCourseId(data.id ?? null);
-      setGeneratedWhiteboardId(null); // 歷史課程要透過 on-demand endpoint 產生白板
       setMarkdownContent(data.markdown || '');
       setTaMessages([INITIAL_TA_MSG]);
       setPhase('course');
@@ -387,6 +465,10 @@ export default function CourseBuilder() {
         body: form,
         signal: controller.signal,
       });
+      if (await openPaywallIfGated(res)) {
+        setMessages(baseMessages); // 丟掉剛加進去的空氣泡
+        return;
+      }
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
 
       const reader = res.body.getReader();
@@ -406,7 +488,7 @@ export default function CourseBuilder() {
     } catch (err) {
       if (isAbortError(err)) return; // 使用者主動取消（切換對話 / 離開頁面），不要蓋錯誤訊息
       console.error(err);
-      setMessages([...baseMessages, { role: 'assistant', content: '⚠️ 連線失敗，請確認後端 (127.0.0.1:8000) 是否啟動。' }]);
+      setMessages([...baseMessages, { role: 'assistant', content: '連線失敗，請稍後再試或聯繫客服。' }]);
     } finally {
       if (streamAbortRef.current === controller) streamAbortRef.current = null;
       setIsLoading(false);
@@ -425,6 +507,203 @@ export default function CourseBuilder() {
     setChapters((prev) => prev.map((c) => (c.id === id ? { ...c, title } : c)));
   };
 
+  // 切換單一子課程的 status（與選擇性綁定 db_course_id），但不弄壞 learningPlan 的不可變性
+  const updateSuggestedCourseStatus = useCallback(
+    (courseId: string, status: SuggestedCourse['status'], dbCourseId?: string) => {
+      setLearningPlan((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          steps: prev.steps.map((s) => ({
+            ...s,
+            suggested_courses: s.suggested_courses.map((c) =>
+              c.course_id === courseId
+                ? { ...c, status, ...(dbCourseId !== undefined ? { db_course_id: dbCourseId } : {}) }
+                : c
+            ),
+          })),
+        };
+      });
+    },
+    []
+  );
+
+  // 把一份已生成的子課程「打開」—— 重用既有單堂課程畫面
+  // （phase='course' + courseData/courseId/markdownContent → page.tsx 原本的 course viewer 自動渲染，
+  //   含 ReactMarkdown、Mermaid、references、右側 TA 助教，且 TA RAG 綁 db_course_id）
+  const openSubCourseInViewer = useCallback((entry: GeneratedSubCourse) => {
+    setCourseData(entry.course_data);
+    setCourseId(entry.db_course_id);
+    setMarkdownContent(entry.markdown);
+    setTaMessages([INITIAL_TA_MSG]);  // 切到新課程時重置助教對話
+    setPhase('course');
+  }, []);
+
+  const handleGenerateSubCourse = async (
+    course: SuggestedCourse,
+    stepTitle: string
+  ) => {
+    if (!learningPlan) return;
+    if (course.status === 'generating') return;
+
+    // 已完成的情境有兩種：
+    //   1) 本次 session 才剛生成 → subCourseStore 有 cache，秒開
+    //   2) 從歷史載入計畫 → 沒 cache 但有 db_course_id → 用既有 loadCourse 從 DB 拉
+    if (course.status === 'completed') {
+      const cached = subCourseStore[course.course_id];
+      if (cached) {
+        openSubCourseInViewer(cached);
+        return;
+      }
+      if (course.db_course_id) {
+        await loadCourse(course.db_course_id);
+        return;
+      }
+      // status 是 completed 卻沒有任何指標 → 退到重新生成（罕見、防呆）
+    }
+    updateSuggestedCourseStatus(course.course_id, 'generating');
+    // 全頁 loading overlay 提示，因為這次會跑 30~60 秒（Tavily + Gemini + embeddings）
+    setIsLoading(true);
+    setLoadingText(`正在生成「${course.title}」並建構助教大腦...`);
+    try {
+      const headers = await getAuthHeaders();
+      if (!headers) {
+        updateSuggestedCourseStatus(course.course_id, 'pending');
+        return;
+      }
+      const res = await fetch(`${API_BASE_URL}/api/generate-sub-course`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          course_id: course.course_id,
+          course_title: course.title,
+          current_step_title: stepTitle,
+          full_plan_context: learningPlan,
+        }),
+      });
+      // FREE_LIMIT_REACHED → 開 paywall，與 handleGenerateCourse 行為一致
+      if (await openPaywallIfGated(res)) {
+        updateSuggestedCourseStatus(course.course_id, 'pending');
+        return;
+      }
+      if (res.status === 429) {
+        const detail = await res.json().catch(() => ({}));
+        alert(detail.detail || '請求過於頻繁，請稍後再試。');
+        updateSuggestedCourseStatus(course.course_id, 'pending');
+        return;
+      }
+      if (res.status === 502 || res.status === 503) {
+        const detail = await res.json().catch(() => ({}));
+        alert(detail.detail || '模型服務目前繁忙或回應格式錯誤，請稍後再試。');
+        updateSuggestedCourseStatus(course.course_id, 'pending');
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data: {
+        course_id: string | null;
+        plan_course_id: string;
+        course_data: CourseData;
+        markdown: string;
+      } = await res.json();
+
+      // db 寫失敗就拿不到 course_id（後端容錯設計），這種情況 TA chat 不會 work，但講義仍可看
+      if (!data.course_id) {
+        alert('課程已生成，但儲存到資料庫失敗，AI 助教暫時無法使用。');
+      }
+      const entry: GeneratedSubCourse = {
+        db_course_id: data.course_id || '',
+        course_data: data.course_data,
+        markdown: data.markdown,
+      };
+      setSubCourseStore((prev) => ({ ...prev, [course.course_id]: entry }));
+      updateSuggestedCourseStatus(course.course_id, 'completed', entry.db_course_id);
+      openSubCourseInViewer(entry);
+      // 新課程出現在歷史列表 & 額度 +1
+      fetchHistoryCourses();
+      fetchUserPlan();
+    } catch (err) {
+      console.error(err);
+      alert('生成課程失敗，請稍後再試。');
+      updateSuggestedCourseStatus(course.course_id, 'pending');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleGeneratePlan = async () => {
+    const topic = planTopic.trim();
+    if (!topic) return;
+    setIsLoading(true);
+    setLoadingText(`正在規劃「${topic}」的完整學習藍圖...`);
+    try {
+      const headers = await getAuthHeaders();
+      if (!headers) { setIsLoading(false); return; }
+      const res = await fetch(`${API_BASE_URL}/api/generate-plan`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic }),
+      });
+      if (res.status === 429) {
+        const detail = await res.json().catch(() => ({}));
+        alert(detail.detail || '請求過於頻繁，請稍後再試。');
+        return;
+      }
+      if (res.status === 502 || res.status === 503) {
+        const detail = await res.json().catch(() => ({}));
+        alert(detail.detail || '模型服務目前繁忙或回應格式錯誤，請稍後再試。');
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data: LearningPlanResponse = await res.json();
+      setLearningPlan(data);
+      // 新計畫立刻反映到歷史側欄
+      fetchHistoryPlans();
+    } catch (err) {
+      console.error(err);
+      alert('生成學習計畫失敗');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // 從歷史側欄載入一個既有計畫到 plan builder
+  const loadPlan = (planFromHistory: HistoryPlan) => {
+    // 已生成過的子課程 cache 屬於前一個計畫，切換時清掉避免錯誤對映
+    setSubCourseStore({});
+    setLearningPlan({
+      plan_id: planFromHistory.plan_id,
+      topic: planFromHistory.topic,
+      steps: planFromHistory.steps,
+    });
+    setPlanTopic('');
+    setBuilderMode('plan');
+    setPhase('chat');
+    setIsHistoryOpen(false);
+  };
+
+  const deletePlan = async (planId: string, topic: string) => {
+    if (!confirm(`確定刪除計畫「${topic}」？（其下子課程不會被刪除）`)) return;
+    try {
+      const headers = await getAuthHeaders();
+      if (!headers) return;
+      const res = await fetch(`${API_BASE_URL}/api/learning-plans/${planId}`, {
+        method: 'DELETE',
+        headers,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      // 樂觀刪除：直接從 list 移除，不再 round-trip 一次
+      setHistoryPlans((prev) => prev.filter((p) => p.plan_id !== planId));
+      // 如果使用者目前正在看這個計畫，清掉
+      if (learningPlan?.plan_id === planId) {
+        setLearningPlan(null);
+        setSubCourseStore({});
+      }
+    } catch (err) {
+      console.error('刪除計畫失敗', err);
+      alert('刪除失敗，請稍後再試。');
+    }
+  };
+
   const handleGenerateCourse = async () => {
     const validChapters = chapters.map((c) => c.title.trim()).filter(Boolean);
     if (!courseTopic.trim() || validChapters.length === 0) return;
@@ -439,25 +718,25 @@ export default function CourseBuilder() {
       form.append('syllabus', syllabus);
       form.append('teaching_style', teachingStyle);
       if (selectedSyllabusFile) form.append('file', selectedSyllabusFile);
-      if (videoUrl.trim()) form.append('video_url', videoUrl.trim());
+      // 公測期間：所有已登入使用者皆可送出 video_url
+      if (videoUrl.trim()) {
+        form.append('video_url', videoUrl.trim());
+      }
       const res = await fetch(`${API_BASE_URL}/api/generate-course`, {
         method: 'POST',
         headers,
         body: form,
       });
-      if (res.status === 403) {
-        const detail = await res.json().catch(() => ({}));
-        if (detail.detail === 'FREE_LIMIT_REACHED') {
-          setIsLoading(false);
-          setIsSyllabusPanelOpen(false);
-          fetchUserPlan();
-          setIsPaywallOpen(true);
-          return;
-        }
+      if (await openPaywallIfGated(res)) {
+        // FREE_LIMIT_REACHED 或 PREMIUM_FEATURE_FILE_UPLOAD：關掉課綱面板並開 paywall
+        setIsLoading(false);
+        setIsSyllabusPanelOpen(false);
+        return;
       }
-      if (res.status === 503) {
+      if (res.status === 503 || res.status === 502) {
+        // 503：Gemini 真的繁忙；502：Gemini 回了無效 JSON。對使用者來說「重試」就對了
         const detail = await res.json().catch(() => ({}));
-        alert(detail.detail || '模型服務目前繁忙，請稍後再試。');
+        alert(detail.detail || '模型服務目前繁忙或回應格式錯誤，請稍後再試。');
         return;
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -465,7 +744,6 @@ export default function CourseBuilder() {
       if (data.course_data) {
         setCourseData(data.course_data);
         setCourseId(data.course_id ?? null);
-        setGeneratedWhiteboardId(data.whiteboard_id ?? null);
         setMarkdownContent(data.markdown);
         setIsSyllabusPanelOpen(false);
         setPhase('course');
@@ -501,6 +779,10 @@ export default function CourseBuilder() {
         body: JSON.stringify({ question, course_id: courseId, history: baseTaMessages }),
         signal: controller.signal,
       });
+      if (await openPaywallIfGated(res)) {
+        setTaMessages(baseTaMessages);
+        return;
+      }
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
 
       const reader = res.body.getReader();
@@ -536,8 +818,209 @@ export default function CourseBuilder() {
     setTeachingStyle('條理');
     setVideoUrl('');
     setIsSyllabusPanelOpen(false);
-    setCourseData(null); setCourseId(null); setGeneratedWhiteboardId(null); setMarkdownContent(''); setTaMessages([INITIAL_TA_MSG]);
+    setCourseData(null); setCourseId(null); setMarkdownContent(''); setTaMessages([INITIAL_TA_MSG]);
   };
+
+  // === 驗證身分中：避免閃爍出登入頁，顯示滿版 loading ===
+  if (isAuthChecking) {
+    return (
+      <div className="min-h-screen bg-white text-black font-sans flex flex-col items-center justify-center">
+        <div className="w-12 h-12 border-4 border-black border-t-transparent rounded-full animate-spin mb-4"></div>
+        <p className="font-bold text-lg">正在驗證身分...</p>
+      </div>
+    );
+  }
+
+  // === 未登入：強制導到專屬登入畫面，完全不渲染主 UI ===
+  if (!currentUser) {
+    return (
+      <div className="min-h-screen bg-white text-black font-sans flex flex-col selection:bg-black selection:text-white">
+        <main className="flex-1 flex flex-col">
+          {/* Hero / 登入 */}
+          <section className="flex items-center justify-center px-4 md:px-8 py-16 md:py-24">
+            <div className="max-w-md w-full text-center space-y-6 border-2 border-black p-8 md:p-12 shadow-[6px_6px_0_0_rgba(0,0,0,1)]">
+              <h1 className="text-3xl md:text-4xl font-bold tracking-wider">專屬課程建構室</h1>
+              <p className="text-sm md:text-base text-gray-700 leading-relaxed">
+                請先登入以開始規劃您的專屬課程與 AI 助教
+              </p>
+
+              {/* 同意條款勾選：必勾才能啟用登入按鈕。
+                  e.stopPropagation 防止點擊「服務條款」連結時順便切換 checkbox（label htmlFor 預設會代為觸發）。 */}
+              <div className="flex items-start gap-2 text-sm text-left leading-relaxed">
+                <input
+                  id="agree-tos"
+                  type="checkbox"
+                  checked={agreedToTerms}
+                  onChange={(e) => setAgreedToTerms(e.target.checked)}
+                  className="mt-1 cursor-pointer accent-black"
+                />
+                <label htmlFor="agree-tos" className="cursor-pointer">
+                  我已閱讀並同意{' '}
+                  <Link
+                    href="/terms"
+                    target="_blank"
+                    onClick={(e) => e.stopPropagation()}
+                    className="underline font-bold hover:bg-black hover:text-white"
+                  >
+                    服務條款
+                  </Link>
+                  {' '}與{' '}
+                  <Link
+                    href="/privacy"
+                    target="_blank"
+                    onClick={(e) => e.stopPropagation()}
+                    className="underline font-bold hover:bg-black hover:text-white"
+                  >
+                    隱私權政策
+                  </Link>
+                </label>
+              </div>
+
+              <button
+                onClick={handleSignIn}
+                disabled={!agreedToTerms}
+                className="w-full border-2 border-black bg-black text-white px-6 py-3 text-base font-bold hover:bg-gray-800 transition disabled:opacity-40 disabled:cursor-not-allowed"
+                title={!agreedToTerms ? '請先勾選同意服務條款' : undefined}
+              >
+                Google 登入
+              </button>
+
+              <a href="#pricing" className="block text-xs text-gray-500 hover:text-black underline underline-offset-4">
+                查看定價方案 ↓
+              </a>
+            </div>
+          </section>
+
+          {/* 定價方案 */}
+          <section id="pricing" className="border-t-2 border-black bg-gray-50 px-4 md:px-8 py-16 md:py-24">
+            <div className="max-w-5xl mx-auto">
+              <div className="text-center mb-12">
+                <h2 className="text-3xl md:text-4xl font-bold tracking-wider mb-3">定價方案</h2>
+                <p className="text-sm md:text-base text-gray-700">選擇適合你的方案，隨時可升級或取消</p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 md:gap-8 max-w-3xl mx-auto">
+                {/* Free */}
+                <div className="border-2 border-black bg-white p-6 md:p-8 flex flex-col shadow-[4px_4px_0_0_rgba(0,0,0,1)]">
+                  <h3 className="text-2xl font-bold">免費版</h3>
+                  <p className="text-sm text-gray-600 mt-1">適合輕度體驗</p>
+                  <div className="flex items-baseline gap-2 mt-4 mb-6">
+                    <span className="text-4xl font-bold">NT$ 0</span>
+                    <span className="text-sm text-gray-500">/ 月</span>
+                  </div>
+                  <ul className="space-y-3 text-sm flex-1">
+                    <li className="flex items-start gap-2">
+                      <span className="font-bold mt-0.5">✓</span>
+                      <span>每月可生成 5 堂課程</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <span className="font-bold mt-0.5">✓</span>
+                      <span>基本 AI 課程顧問</span>
+                    </li>
+                    <li className="flex items-start gap-2 text-gray-400">
+                      <span className="font-bold mt-0.5">✕</span>
+                      <span>不支援檔案附加</span>
+                    </li>
+                    <li className="flex items-start gap-2 text-gray-400">
+                      <span className="font-bold mt-0.5">✕</span>
+                      <span>不支援 YouTube 影片參考</span>
+                    </li>
+                    <li className="flex items-start gap-2 text-gray-400">
+                      <span className="font-bold mt-0.5">✕</span>
+                      <span>不支援白板與筆記</span>
+                    </li>
+                    <li className="flex items-start gap-2 text-gray-400">
+                      <span className="font-bold mt-0.5">✕</span>
+                      <span>不支援隨堂 AI 助教</span>
+                    </li>
+                  </ul>
+                </div>
+
+                {/* Pro */}
+                <div className="relative border-2 border-black bg-yellow-300 p-6 md:p-8 flex flex-col shadow-[4px_4px_0_0_rgba(0,0,0,1)]">
+                  <div className="absolute -top-3 right-6 bg-black text-white px-3 py-1 text-xs font-bold tracking-wider">
+                    推薦
+                  </div>
+                  <h3 className="text-2xl font-bold">專業版</h3>
+                  <p className="text-sm text-gray-800 mt-1">解鎖完整功能</p>
+                  <div className="flex items-baseline gap-2 mt-4 mb-6">
+                    <span className="text-4xl font-bold">NT$ 300</span>
+                    <span className="text-sm text-gray-700">/ 月</span>
+                  </div>
+                  <ul className="space-y-3 text-sm flex-1">
+                    <li className="flex items-start gap-2">
+                      <span className="font-bold mt-0.5">✓</span>
+                      <span>每月無限制生成課程</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <span className="font-bold mt-0.5">✓</span>
+                      <span>AI 課程顧問（含檔案附加）</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <span className="font-bold mt-0.5">✓</span>
+                      <span>YouTube 影片字幕參考</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <span className="font-bold mt-0.5">✓</span>
+                      <span>白板與 Markdown 筆記模式</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <span className="font-bold mt-0.5">✓</span>
+                      <span>隨堂 AI 助教（RAG 問答）</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <span className="font-bold mt-0.5">✓</span>
+                      <span>課程一鍵轉重點筆記</span>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+
+              <p className="text-center text-xs text-gray-500 mt-8">
+                付款由藍新金流安全處理，支援信用卡。如需開立發票或退款，請來信客服。
+              </p>
+            </div>
+          </section>
+        </main>
+
+        {/* Footer */}
+        <footer className="border-t-2 border-black bg-white px-4 md:px-8 py-8">
+          <div className="max-w-5xl mx-auto flex flex-col md:flex-row md:items-start md:justify-between gap-6 text-sm">
+            <div className="text-center md:text-left">
+              <p className="font-bold tracking-wider mb-2">客服聯絡資訊</p>
+              <p className="text-gray-700">
+                Email：
+                <a
+                  href="mailto:d94309793@gmail.com"
+                  className="underline font-bold hover:bg-black hover:text-white"
+                >
+                  d94309793@gmail.com
+                </a>
+              </p>
+              <p className="text-gray-700 mt-1">客服時間：週一至週五 09:00-18:00</p>
+            </div>
+
+            <nav
+              aria-label="footer"
+              className="flex items-center justify-center md:justify-end gap-4 text-gray-700"
+            >
+              <Link href="/privacy" className="hover:underline hover:text-black">
+                隱私權政策
+              </Link>
+              <span aria-hidden="true" className="text-gray-300">|</span>
+              <Link href="/terms" className="hover:underline hover:text-black">
+                服務條款
+              </Link>
+            </nav>
+          </div>
+
+          <div className="max-w-5xl mx-auto mt-6 pt-4 border-t border-gray-200 text-center text-xs text-gray-500">
+            © {new Date().getFullYear()} 專屬課程建構室. All rights reserved.
+          </div>
+        </footer>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-white text-black font-sans selection:bg-black selection:text-white">
@@ -552,7 +1035,7 @@ export default function CourseBuilder() {
               我的課程
             </button>
             <button
-              onClick={() => { setCurrentView('whiteboards'); }}
+              onClick={() => setCurrentView('whiteboards')}
               className={`px-3 py-1 text-sm font-bold transition border-l-2 border-black ${currentView === 'whiteboards' ? 'bg-black text-white' : 'hover:bg-gray-100'}`}
             >
               我的筆記
@@ -560,39 +1043,21 @@ export default function CourseBuilder() {
           </nav>
         </div>
         <div className="flex items-center gap-2">
-          {currentUser ? (
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-gray-600 hidden md:inline max-w-[160px] truncate" title={currentUser.email ?? ''}>
-                {currentUser.email}
-              </span>
-              {userPlan?.is_premium ? (
-                <span className="text-xs font-bold bg-yellow-300 text-black border-2 border-black px-2 py-1">
-                  ⭐ 專業版
-                </span>
-              ) : (
-                <button
-                  onClick={() => setIsPaywallOpen(true)}
-                  className="text-xs font-bold border-2 border-black bg-white text-black px-2 py-1 hover:bg-yellow-300 transition"
-                  title="點擊升級"
-                >
-                  免費版{userPlan ? ` (${userPlan.course_count}/${userPlan.free_limit})` : ''}
-                </button>
-              )}
-              <button
-                onClick={handleSignOut}
-                className="text-sm font-bold border border-black px-4 py-1 hover:bg-black hover:text-white transition"
-              >
-                登出
-              </button>
-            </div>
-          ) : (
+          {/* 走到這裡代表已登入（未登入者在 early return 被導去專屬登入畫面），不需要再渲染登入按鈕 */}
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-gray-600 hidden md:inline max-w-[160px] truncate" title={currentUser.email ?? ''}>
+              {currentUser.email}
+            </span>
+            <span className="text-xs font-bold bg-green-200 text-black border-2 border-black px-2 py-1">
+              🎉 免費公測中
+            </span>
             <button
-              onClick={handleSignIn}
-              className="text-sm font-bold border-2 border-black bg-black text-white px-4 py-1 hover:bg-gray-800 transition"
+              onClick={handleSignOut}
+              className="text-sm font-bold border border-black px-4 py-1 hover:bg-black hover:text-white transition"
             >
-              Google 登入
+              登出
             </button>
-          )}
+          </div>
           {currentView === 'courses' && phase === 'course' && (
             <button
               onClick={() => setShowAssistant(!showAssistant)}
@@ -640,43 +1105,103 @@ export default function CourseBuilder() {
                 關閉
               </button>
             </div>
+
+            {/* Tab：單堂課程 / 學習計畫 */}
+            <div className="grid grid-cols-2 border-b-2 border-black shrink-0">
+              <button
+                type="button"
+                onClick={() => setHistoryTab('course')}
+                className={`p-3 font-bold text-sm transition ${historyTab === 'course' ? 'bg-black text-white' : 'bg-white text-black hover:bg-gray-100'}`}
+              >
+                📘 單堂課程{historyCourses.length > 0 && ` (${historyCourses.length})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryTab('plan')}
+                className={`p-3 font-bold text-sm transition border-l-2 border-black ${historyTab === 'plan' ? 'bg-black text-white' : 'bg-white text-black hover:bg-gray-100'}`}
+              >
+                🗺️ 學習計畫{historyPlans.length > 0 && ` (${historyPlans.length})`}
+              </button>
+            </div>
+
             <div className="flex-1 overflow-y-auto">
-              {historyCourses.length === 0 ? (
-                <div className="p-6 text-center text-gray-500 text-sm">
-                  尚無歷史紀錄<br />生成第一堂課後會顯示於此。
-                </div>
-              ) : (
-                <ul>
-                  {historyCourses.map((h) => (
-                    <li key={h.id} className="border-b border-black flex">
-                      <button
-                        onClick={() => loadCourse(h.id)}
-                        className="flex-1 text-left p-4 hover:bg-gray-100 transition"
-                      >
-                        <div className="font-bold line-clamp-2">{h.course_title || '(未命名課程)'}</div>
-                        <div className="text-xs text-gray-500 mt-1 font-mono">
-                          {new Date(h.created_at).toLocaleString('zh-TW', {
-                            year: 'numeric', month: '2-digit', day: '2-digit',
-                            hour: '2-digit', minute: '2-digit',
-                          })}
-                        </div>
-                      </button>
-                      <button
-                        onClick={() => deleteCourse(h.id, h.course_title)}
-                        className="shrink-0 px-4 border-l border-black text-sm font-bold text-red-600 hover:bg-red-600 hover:text-white transition"
-                        aria-label="刪除課程"
-                        title="刪除課程"
-                      >
-                        刪除
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+              {historyTab === 'course' && (
+                historyCourses.length === 0 ? (
+                  <div className="p-6 text-center text-gray-500 text-sm">
+                    尚無歷史紀錄<br />生成第一堂課後會顯示於此。
+                  </div>
+                ) : (
+                  <ul>
+                    {historyCourses.map((h) => (
+                      <li key={h.id} className="border-b border-black flex">
+                        <button
+                          onClick={() => loadCourse(h.id)}
+                          className="flex-1 text-left p-4 hover:bg-gray-100 transition"
+                        >
+                          <div className="font-bold line-clamp-2">{h.course_title || '(未命名課程)'}</div>
+                          <div className="text-xs text-gray-500 mt-1 font-mono">
+                            {new Date(h.created_at).toLocaleString('zh-TW', {
+                              year: 'numeric', month: '2-digit', day: '2-digit',
+                              hour: '2-digit', minute: '2-digit',
+                            })}
+                          </div>
+                        </button>
+                        <button
+                          onClick={() => deleteCourse(h.id, h.course_title)}
+                          className="shrink-0 px-4 border-l border-black text-sm font-bold text-red-600 hover:bg-red-600 hover:text-white transition"
+                          aria-label="刪除課程"
+                          title="刪除課程"
+                        >
+                          刪除
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )
+              )}
+
+              {historyTab === 'plan' && (
+                historyPlans.length === 0 ? (
+                  <div className="p-6 text-center text-gray-500 text-sm">
+                    尚無學習計畫<br />在「完整學習計畫」模式生成第一個後會顯示於此。
+                  </div>
+                ) : (
+                  <ul>
+                    {historyPlans.map((p) => (
+                      <li key={p.plan_id} className="border-b border-black flex">
+                        <button
+                          onClick={() => loadPlan(p)}
+                          className="flex-1 text-left p-4 hover:bg-gray-100 transition"
+                        >
+                          <div className="font-bold line-clamp-2">{p.topic || '(未命名計畫)'}</div>
+                          <div className="text-xs text-gray-500 mt-1 font-mono flex items-center gap-2">
+                            <span>{p.steps.length} 個階段</span>
+                            <span className="text-gray-300">|</span>
+                            <span>
+                              {new Date(p.created_at).toLocaleString('zh-TW', {
+                                year: 'numeric', month: '2-digit', day: '2-digit',
+                                hour: '2-digit', minute: '2-digit',
+                              })}
+                            </span>
+                          </div>
+                        </button>
+                        <button
+                          onClick={() => deletePlan(p.plan_id, p.topic)}
+                          className="shrink-0 px-4 border-l border-black text-sm font-bold text-red-600 hover:bg-red-600 hover:text-white transition"
+                          aria-label="刪除計畫"
+                          title="刪除計畫"
+                        >
+                          刪除
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )
               )}
             </div>
             <div className="border-t-2 border-black p-3 shrink-0">
               <button
-                onClick={fetchHistoryCourses}
+                onClick={historyTab === 'course' ? fetchHistoryCourses : fetchHistoryPlans}
                 className="w-full border-2 border-black bg-white p-2 text-sm font-bold hover:bg-black hover:text-white transition"
               >
                 重新整理
@@ -686,7 +1211,7 @@ export default function CourseBuilder() {
         </>
       )}
 
-      <main className="max-w-6xl mx-auto p-4 md:p-8">
+      <main className="max-w-6xl mx-auto p-4 md:p-8 pb-24 md:pb-20">
         {isLoading && (
           <div className="fixed inset-0 bg-white/80 backdrop-blur-sm z-50 flex flex-col items-center justify-center">
             <div className="w-12 h-12 border-4 border-black border-t-transparent rounded-full animate-spin mb-4"></div>
@@ -694,9 +1219,29 @@ export default function CourseBuilder() {
           </div>
         )}
 
-        {/* ================= 階段一：聊天需求 ================= */}
+        {/* ================= 階段一：聊天需求 / 學習計畫 ================= */}
         {currentView === 'courses' && phase === 'chat' && (
           <div className="flex flex-col h-[calc(100vh-140px)] max-w-4xl mx-auto">
+            {/* Mode tab：單堂課程 vs 完整學習計畫 */}
+            <div className="grid grid-cols-2 border-2 border-black mb-4 shrink-0">
+              <button
+                type="button"
+                onClick={() => setBuilderMode('course')}
+                className={`p-3 font-bold text-sm md:text-base transition ${builderMode === 'course' ? 'bg-black text-white' : 'bg-white text-black hover:bg-gray-100'}`}
+              >
+                單堂課程
+              </button>
+              <button
+                type="button"
+                onClick={() => setBuilderMode('plan')}
+                className={`p-3 font-bold text-sm md:text-base transition border-l-2 border-black ${builderMode === 'plan' ? 'bg-black text-white' : 'bg-white text-black hover:bg-gray-100'}`}
+              >
+                完整學習計畫
+              </button>
+            </div>
+
+            {builderMode === 'course' && (
+            <>
             <div className="flex-1 overflow-y-auto pr-2 space-y-4">
               {messages.map((msg, i) => (
                 <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
@@ -743,6 +1288,148 @@ export default function CourseBuilder() {
                 開啟課綱設定面板
               </button>
             </div>
+            </>
+            )}
+
+            {builderMode === 'plan' && (
+              <div className="flex-1 overflow-y-auto pr-2">
+                {/* Input + Generate */}
+                <div className="border-2 border-black bg-white p-4 md:p-6 space-y-3 mb-6 shadow-[4px_4px_0_0_rgba(0,0,0,1)]">
+                  <label htmlFor="plan-topic" className="font-bold block text-base">
+                    想學什麼？輸入一個主題，AI 會為你規劃 4-6 個循序漸進的階段
+                  </label>
+                  <input
+                    id="plan-topic"
+                    type="text"
+                    value={planTopic}
+                    onChange={(e) => setPlanTopic(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && planTopic.trim() && !isLoading) handleGeneratePlan(); }}
+                    placeholder="例如：居家增肌、JavaScript 全端開發、第二外語德文..."
+                    className="w-full border-2 border-black p-3 outline-none focus:bg-gray-50"
+                    maxLength={200}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleGeneratePlan}
+                    disabled={!planTopic.trim() || isLoading}
+                    className="w-full border-2 border-black bg-black text-white p-3 font-bold hover:bg-gray-800 transition disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isLoading ? '規劃中...' : '生成學習計畫'}
+                  </button>
+                </div>
+
+                {/* Timeline 結果 */}
+                {learningPlan && (
+                  <section className="space-y-4">
+                    <header className="border-b-2 border-black pb-3">
+                      <p className="text-xs text-gray-500 mb-1 tracking-wider">學習藍圖</p>
+                      <h2 className="text-2xl md:text-3xl font-bold leading-tight">
+                        {learningPlan.topic}
+                      </h2>
+                      <p className="text-xs text-gray-500 mt-2">
+                        共 {learningPlan.steps.length} 個階段
+                      </p>
+                    </header>
+
+                    {/* Vertical Timeline */}
+                    <div className="relative pl-14 pt-2">
+                      {/* 中線 */}
+                      <div
+                        aria-hidden="true"
+                        className="absolute left-5 top-4 bottom-4 w-0.5 bg-black"
+                      />
+
+                      {learningPlan.steps.map((step) => (
+                        <div key={step.step_number} className="relative mb-6 last:mb-0">
+                          {/* 編號圓圈 */}
+                          <div
+                            className="absolute -left-14 top-0 w-11 h-11 border-2 border-black bg-yellow-300 flex items-center justify-center font-bold text-lg shadow-[2px_2px_0_0_rgba(0,0,0,1)]"
+                            aria-label={`第 ${step.step_number} 階段`}
+                          >
+                            {step.step_number}
+                          </div>
+                          {/* 卡片 */}
+                          <article className="border-2 border-black bg-white p-4 md:p-5 shadow-[4px_4px_0_0_rgba(0,0,0,1)]">
+                            <h3 className="font-bold text-lg mb-2">{step.title}</h3>
+                            <p className="text-sm leading-relaxed text-gray-700 whitespace-pre-wrap">
+                              {step.description}
+                            </p>
+
+                            {/* 子課程列表 */}
+                            {step.suggested_courses && step.suggested_courses.length > 0 && (
+                              <div className="mt-4 pt-4 border-t-2 border-dashed border-gray-300 space-y-2">
+                                <p className="text-xs font-bold tracking-wider text-gray-500">
+                                  建議子課程
+                                </p>
+                                {step.suggested_courses.map((course) => {
+                                  const isGenerating = course.status === 'generating';
+                                  const isCompleted = course.status === 'completed';
+                                  return (
+                                    <div
+                                      key={course.course_id}
+                                      className={`border-2 ${isCompleted ? 'border-black bg-green-50' : 'border-gray-300 bg-gray-50'} p-3 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 transition-colors`}
+                                    >
+                                      <div className="flex-1 min-w-0">
+                                        <div className="flex items-center gap-2 mb-1">
+                                          <span className="text-xs font-bold tracking-wider text-gray-500">
+                                            單堂課程
+                                          </span>
+                                          {isCompleted && (
+                                            <span className="text-xs font-bold text-green-700">
+                                              ✓ 已完成
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="font-bold text-sm">{course.title}</p>
+                                        <p className="text-xs text-gray-600 mt-1 leading-relaxed">
+                                          {course.description}
+                                        </p>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleGenerateSubCourse(course, step.title)}
+                                        disabled={isGenerating}
+                                        className={`shrink-0 border-2 border-black px-4 py-2 font-bold text-sm transition disabled:opacity-50 disabled:cursor-wait ${
+                                          isCompleted
+                                            ? 'bg-white text-black hover:bg-black hover:text-white'
+                                            : 'bg-yellow-300 text-black hover:bg-yellow-400'
+                                        }`}
+                                        aria-label={isCompleted ? '查看課程' : '開始上課'}
+                                      >
+                                        {isGenerating ? (
+                                          <span className="flex items-center gap-2">
+                                            <span className="w-3 h-3 border-2 border-black border-t-transparent rounded-full animate-spin" />
+                                            生成中
+                                          </span>
+                                        ) : isCompleted ? (
+                                          '查看課程'
+                                        ) : (
+                                          '開始上課'
+                                        )}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </article>
+                        </div>
+                      ))}
+                    </div>
+
+                    <p className="text-xs text-gray-500 text-center pt-4 border-t border-gray-200">
+                      想針對某個階段深入學習？切換回「單堂課程」用該階段標題當主題即可。
+                    </p>
+                  </section>
+                )}
+
+                {!learningPlan && (
+                  <div className="text-center text-sm text-gray-500 py-8">
+                    在上方輸入想學習的主題，點擊「生成學習計畫」開始
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -913,10 +1600,10 @@ export default function CourseBuilder() {
                   下載 Markdown 講義
                 </a>
                 <button
-                  onClick={handleConvertToWhiteboard}
+                  onClick={handleGenerateTextNote}
                   className="inline-block border-2 border-black bg-black text-white px-4 py-2 font-bold hover:bg-gray-800 transition"
                 >
-                  🧠 一鍵轉為學習白板
+                  ✨ 一鍵生成 AI 重點筆記
                 </button>
               </div>
             </section>
@@ -959,6 +1646,36 @@ export default function CourseBuilder() {
 
       </main>
 
+      {/* 主畫面底部 footer：永遠貼底（fixed），審核員與使用者隨時看得到客服資訊。
+          z-40 確保它被 header (z-50)、sidebar backdrop (z-55)、loading overlay (z-50)、PaywallModal (z-100) 覆蓋。
+          <main> 加上 pb-24 / md:pb-20 讓內容能滾過 footer 不被擋住底部。 */}
+      <footer className="fixed bottom-0 left-0 right-0 z-40 border-t-2 border-black bg-white px-4 md:px-8 py-2 md:py-3">
+        <div className="max-w-6xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-3 text-xs text-gray-600">
+          <div className="text-center sm:text-left leading-tight">
+            <span className="whitespace-nowrap">
+              客服信箱：
+              <a
+                href="mailto:d94309793@gmail.com"
+                className="underline font-bold hover:bg-black hover:text-white"
+              >
+                d94309793@gmail.com
+              </a>
+            </span>
+            <span className="hidden md:inline mx-2 text-gray-300">|</span>
+            <span className="block md:inline whitespace-nowrap">客服時間：週一至週五 09:00-18:00</span>
+          </div>
+          <nav aria-label="footer" className="flex items-center justify-center gap-3 whitespace-nowrap">
+            <Link href="/privacy" className="hover:underline hover:text-black">
+              隱私權政策
+            </Link>
+            <span aria-hidden="true" className="text-gray-300">|</span>
+            <Link href="/terms" className="hover:underline hover:text-black">
+              服務條款
+            </Link>
+          </nav>
+        </div>
+      </footer>
+
       <PaywallModal
         open={isPaywallOpen}
         onClose={() => setIsPaywallOpen(false)}
@@ -966,6 +1683,7 @@ export default function CourseBuilder() {
         courseCount={userPlan?.course_count}
         freeLimit={userPlan?.free_limit}
       />
+
     </div>
   );
 }

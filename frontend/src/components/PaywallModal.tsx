@@ -43,9 +43,9 @@ export default function PaywallModal({ open, onClose, onUpgrade, courseCount, fr
 
           <ul className="space-y-2 text-sm">
             {[
-              '無限制生成 AI 課程（免費版僅限 3 堂）',
+              '無限制生成 AI 課程（免費版每月僅限 5 堂）',
               '保留所有歷史紀錄，隨時回來閱讀',
-              '「一鍵轉為學習白板」解鎖',
+              '「一鍵生成 AI 重點筆記」解鎖',
               '完整 Mermaid 圖表、情境配圖、Tavily 聯網資料',
               'AI 助教 RAG 問答無使用限制',
             ].map((line, i) => (
@@ -68,7 +68,7 @@ export default function PaywallModal({ open, onClose, onUpgrade, courseCount, fr
               ⭐ 立即升級專業版
             </button>
             <p className="text-xs text-gray-500 text-center">
-              將跳轉至綠界支付頁面，支援信用卡付款
+              將跳轉至藍新金流支付頁面，支援信用卡付款
             </p>
           </div>
         </div>
